@@ -52,6 +52,10 @@ Z7_DEFINE_GUID(CLSID_CZipContextMenu,
     k_7zip_GUID_Data3_Common,
     0x10, 0x00, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00);
 
+// Separate packaged COM identity for the Windows 11 menu.
+Z7_DEFINE_GUID(CLSID_LocalExplorerMenu, 0x41df78c1, 0xdbab, 0x470d,
+    0xad, 0x23, 0xd8, 0x0b, 0x99, 0x03, 0xef, 0xac);
+
 using namespace NWindows;
 
 extern
@@ -177,7 +181,7 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
 {
   ODS("In DllGetClassObject\r\n");
   *ppv = NULL;
-  if (IsEqualIID(rclsid, CLSID_CZipContextMenu))
+  if (IsEqualIID(rclsid, CLSID_CZipContextMenu) || IsEqualIID(rclsid, CLSID_LocalExplorerMenu))
   {
     CShellExtClassFactory *cf;
     try

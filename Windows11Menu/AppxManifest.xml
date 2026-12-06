@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Package xmlns="http://schemas.microsoft.com/appx/manifest/foundation/windows10"
+         xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
+         xmlns:com="http://schemas.microsoft.com/appx/manifest/com/windows10"
+         xmlns:desktop4="http://schemas.microsoft.com/appx/manifest/desktop/windows10/4"
+         xmlns:desktop5="http://schemas.microsoft.com/appx/manifest/desktop/windows10/5"
+         xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+         IgnorableNamespaces="uap com desktop4 desktop5 rescap">
+  <Identity Name="Local.SevenZip.ExplorerMenu" Publisher="CN=7-Zip Local Menu" Version="26.6.1.0" ProcessorArchitecture="x64"/>
+  <Properties>
+    <DisplayName>7-Zip Windows 11 Menu</DisplayName>
+    <PublisherDisplayName>7-Zip Local Menu</PublisherDisplayName>
+    <Logo>Logo.png</Logo>
+  </Properties>
+  <Dependencies>
+    <TargetDeviceFamily Name="Windows.Desktop" MinVersion="10.0.22000.0" MaxVersionTested="10.0.22631.0"/>
+  </Dependencies>
+  <Resources><Resource Language="en-us"/></Resources>
+  <Applications>
+    <Application Id="Menu" Executable="7zFM.exe" EntryPoint="Windows.FullTrustApplication">
+      <uap:VisualElements DisplayName="7-Zip" Description="7-Zip Windows 11 Menu" AppListEntry="none"
+          Square150x150Logo="Logo.png" Square44x44Logo="SmallLogo.png" BackgroundColor="transparent"/>
+      <Extensions>
+        <com:Extension Category="windows.comServer">
+          <com:ComServer>
+            <com:SurrogateServer DisplayName="7-Zip">
+              <com:Class Id="41DF78C1-DBAB-470D-AD23-D80B9903EFAC" Path="7-zip.dll" ThreadingModel="STA"/>
+            </com:SurrogateServer>
+          </com:ComServer>
+        </com:Extension>
+        <desktop4:Extension Category="windows.fileExplorerContextMenus">
+          <desktop4:FileExplorerContextMenus>
+            <desktop5:ItemType Type="*"><desktop5:Verb Id="SevenZip" Clsid="41DF78C1-DBAB-470D-AD23-D80B9903EFAC"/></desktop5:ItemType>
+            <desktop5:ItemType Type="Directory"><desktop5:Verb Id="SevenZip" Clsid="41DF78C1-DBAB-470D-AD23-D80B9903EFAC"/></desktop5:ItemType>
+          </desktop4:FileExplorerContextMenus>
+        </desktop4:Extension>
+      </Extensions>
+    </Application>
+  </Applications>
+  <Capabilities><rescap:Capability Name="runFullTrust"/></Capabilities>
+</Package>

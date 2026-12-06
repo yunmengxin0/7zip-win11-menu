@@ -1,0 +1,39 @@
+# 7-Zip Windows 11 右键菜单
+
+在资源管理器里右键文件或文件夹，直接展开 **7-Zip**，即可打开压缩包、解压到当前位置或同名文件夹，也可以把选中的多个文件添加到一个压缩包。菜单项来自 7-Zip 26.06 的命令列表，会随选区和 7-Zip 菜单设置变化。
+
+![Windows 11 文件右键菜单中的 7-Zip 入口](docs/Explorer-menu.png)
+
+这是基于 Igor Pavlov 的 7-Zip 26.06 制作的社区修改版，当前发布包适用于 **Windows 11 x64**。首次安装需要管理员确认以信任本项目的自签名公钥证书。
+
+## 安装
+
+从对应版本的 Release 下载名称以 `win-x64.zip` 结尾的安装包和同名 `.sha256` 校验文件。解压 ZIP 后，打开其中的 `INSTALL.md`，按步骤执行 `Install.ps1`。包中包含运行所需的 7-Zip 程序、语言文件和公钥证书。[安装、验签与卸载](Windows11Menu/INSTALL.md)
+
+## 从源码构建
+
+构建机需要 Windows x64、Visual Studio C++ x64 工具链和 Windows SDK，并预先安装 **7-Zip 26.06 x64**。脚本从本仓库编译菜单扩展，从同版本的 7-Zip 安装目录取得压缩程序、语言文件、帮助和自解压模块。打开 x64 Native Tools Command Prompt，在仓库根目录运行以下命令。
+
+```bat
+powershell -NoProfile -File Windows11Menu\Build.ps1
+```
+
+默认运行文件目录为 `%ProgramFiles%\7-Zip`。自定义安装位置可传入 `-Runtime "D:\Apps\7-Zip"`。新版本可传入四段式参数，例如 `-Version 26.6.2.0`。
+
+构建脚本在当前用户的个人证书库中创建或复用项目代码签名证书。私钥设为不可导出。签名后的 MSIX 和公钥 CER 位于 `Windows11Menu/dist/`。在其他电脑上自行构建时，首次安装须信任该次构建使用的证书。
+
+## 制作发布附件
+
+在构建机上信任并验证自己的包后，从仓库根目录运行以下命令。
+
+```bat
+powershell -NoProfile -File Windows11Menu\Release.ps1
+```
+
+`release/` 会生成包含安装包、公钥证书、安装脚本、安装说明和许可证的 ZIP，以及它的 SHA-256 校验文件。发布时上传这两个附件，并将相同版本的完整源码标签一并公开。安装包的版本取自 MSIX 清单。
+
+## 源码和许可
+
+标签 `upstream-26.06` 对应原始源码包的内容，`v26.6.1.0` 对应首个菜单版本。运行 `git diff upstream-26.06..v26.6.1.0 -- CPP` 可查看对上游 C++ 代码的全部修改。Windows 11 应用包清单和构建、安装、发布脚本位于 `Windows11Menu/`。
+
+上游保留各文件的原有许可，包括 LGPL、BSD、公共领域声明和部分 RAR 代码的附加条款。本项目新增脚本及菜单修改采用 LGPL-2.1-or-later。[上游授权说明](DOC/License.txt) · [LGPL 正文](DOC/copying.txt) · [unRAR 条款](DOC/unRarLicense.txt)

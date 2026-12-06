@@ -1565,12 +1565,23 @@ static HRESULT LoadPaths(IShellItemArray *psiItemArray, UStringVector &paths)
 void CZipExplorerCommand::LoadItems(IShellItemArray *psiItemArray)
 {
   SubCommands.Clear();
+  CurrentSubCommand = 0;
+  _isMenuForFM = false;
+  _attribs.Clear();
   _fileNames.Clear();
   {
     UStringVector paths;
     if (LoadPaths(psiItemArray, paths) != S_OK)
       return;
     _fileNames = paths;
+  }
+  for (unsigned i = 0; i < _fileNames.Size(); i++)
+  {
+    if (NFind::DoesDirExist(us2fs(_fileNames[i])))
+    {
+      _attribs.FirstDirIndex = (int)i;
+      break;
+    }
   }
   const HRESULT res = QueryContextMenu(
       NULL, // hMenu,
@@ -1600,6 +1611,10 @@ void CZipExplorerCommand::LoadItems(IShellItemArray *psiItemArray)
       
     CZipContextMenu *shellExt = new CZipContextMenu();
     shellExt->IsRoot = false;
+    shellExt->_attribs = _attribs;
+    shellExt->_fileNames_WereReduced = _fileNames_WereReduced;
+    shellExt->_elimDup = _elimDup;
+    shellExt->_writeZone = _writeZone;
 
     if (cmi.CtxCommandType == CtxCommandType_CrcRoot && !useCascadedCrc)
       shellExt->IsSeparator = true;
@@ -1641,7 +1656,8 @@ Z7_COMWF_B CZipExplorerCommand::GetTitle(IShellItemArray *psiItemArray, LPWSTR *
   UString name;
   if (IsRoot)
   {
-    LoadItems(psiItemArray);
+    if (psiItemArray)
+      LoadItems(psiItemArray);
     name = "7-Zip"; //  "New"
   }
   else
@@ -1719,6 +1735,8 @@ Z7_COMWF_B CZipExplorerCommand::Invoke(IShellItemArray *psiItemArray, IBindCtx *
   _fileNames.Clear();
   UStringVector paths;
   RINOK(LoadPaths(psiItemArray, paths))
+  if (paths.IsEmpty())
+    return E_INVALIDARG;
   _fileNames = paths;
   return InvokeCommandCommon(_commandMap_Cur[0]);
 

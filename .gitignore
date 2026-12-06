@@ -1,0 +1,16 @@
+/Windows11Menu/dist/
+/release/
+**/x64/
+**/arm64/*.obj
+**/x86/*.obj
+*.obj
+*.pdb
+*.ilk
+*.exp
+*.pfx
+*.p12
+*.key
+*.pvk
+*.msix
+*.cer
+.vs/
