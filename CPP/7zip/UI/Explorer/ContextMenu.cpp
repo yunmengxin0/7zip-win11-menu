@@ -162,8 +162,7 @@ win10 tests:
 */
 
 
-CZipContextMenu::CZipContextMenu(bool classicChecksumOnly):
-   _classicChecksumOnly(classicChecksumOnly),
+CZipContextMenu::CZipContextMenu():
    _isMenuForFM(true),
    _fileNames_WereReduced(true),
    _dropMode(false),
@@ -183,6 +182,17 @@ CZipContextMenu::~CZipContextMenu()
   if (_bitmap)
     DeleteObject(_bitmap);
   InterlockedDecrement(&g_DllRefCount);
+}
+
+Z7_COMWF_B CZipContextMenu::SetSite(IUnknown *site)
+{
+  _site = site;
+  return S_OK;
+}
+Z7_COMWF_B CZipContextMenu::GetSite(REFIID iid, void **site)
+{
+  *site = NULL;
+  return _site ? _site->QueryInterface(iid, site) : E_FAIL;
 }
 
 // IShellExtInit
@@ -632,15 +642,6 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
   ODS("### 40")
   CContextMenuInfo ci;
   ci.Load();
-  if (_classicChecksumOnly)
-  {
-    // Explorer also includes our modern commands in the classic menu.
-    // Add only the checksum group there to avoid a second 7-Zip entry.
-    ci.Flags &= NContextMenuFlags::kCRC | NContextMenuFlags::kCRC_Cascaded;
-    if (ci.Flags == 0)
-      return S_OK;
-    ci.Cascaded.Val = false;
-  }
   ODS("### 44")
 
   _elimDup = ci.ElimDup;
@@ -1722,7 +1723,13 @@ Z7_COMWF_B CZipExplorerCommand::GetState(IShellItemArray * /* psiItemArray */, B
 {
   // COM_TRY_BEGIN
   ODS("- GetState()")
-  *pCmdState = ECS_ENABLED;
+  // The classic Explorer command adapter supplies an IOleWindow site.
+  // Its modern flyout supplies only IServiceProvider. Keep the native
+  // IContextMenu entry in the classic host and suppress its modern copy.
+  CMyComPtr<IOleWindow> classicHost;
+  *pCmdState = IsRoot && _site
+      && SUCCEEDED(_site->QueryInterface(IID_PPV_ARGS(&classicHost)))
+      ? ECS_HIDDEN : ECS_ENABLED;
   return S_OK;
   // COM_TRY_END
 }

@@ -56,7 +56,7 @@ Z7_DEFINE_GUID(CLSID_CZipContextMenu,
 Z7_DEFINE_GUID(CLSID_LocalExplorerMenu, 0x41df78c1, 0xdbab, 0x470d,
     0xad, 0x23, 0xd8, 0x0b, 0x99, 0x03, 0xef, 0xac);
 
-Z7_DEFINE_GUID(CLSID_LocalChecksumMenu, 0xb0ba487e, 0x4110, 0x4bea,
+Z7_DEFINE_GUID(CLSID_LocalClassicMenu, 0xb0ba487e, 0x4110, 0x4bea,
     0xaf, 0x78, 0xf7, 0x7b, 0xcb, 0xda, 0x2c, 0xf2);
 
 using namespace NWindows;
@@ -85,13 +85,12 @@ class CShellExtClassFactory Z7_final:
   public IClassFactory,
   public CMyUnknownImp
 {
-  bool _classicChecksumOnly;
   Z7_COM_UNKNOWN_IMP_1_MT(IClassFactory)
   
   STDMETHOD(CreateInstance)(LPUNKNOWN, REFIID, void**) Z7_override Z7_final;
   STDMETHOD(LockServer)(BOOL) Z7_override Z7_final;
 public:
-   CShellExtClassFactory(bool classicChecksumOnly): _classicChecksumOnly(classicChecksumOnly)
+   CShellExtClassFactory()
       { InterlockedIncrement(&g_DllRefCount); }
   ~CShellExtClassFactory() { InterlockedDecrement(&g_DllRefCount); }
 };
@@ -112,7 +111,7 @@ Z7_COMWF_B CShellExtClassFactory::CreateInstance(LPUNKNOWN pUnkOuter,
   CZipContextMenu *shellExt;
   try
   {
-    shellExt = new CZipContextMenu(_classicChecksumOnly);
+    shellExt = new CZipContextMenu;
   }
   catch(...) { return E_OUTOFMEMORY; }
   if (!shellExt)
@@ -187,12 +186,12 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
   ODS("In DllGetClassObject\r\n");
   *ppv = NULL;
   if (IsEqualIID(rclsid, CLSID_CZipContextMenu) || IsEqualIID(rclsid, CLSID_LocalExplorerMenu)
-      || IsEqualIID(rclsid, CLSID_LocalChecksumMenu))
+      || IsEqualIID(rclsid, CLSID_LocalClassicMenu))
   {
     CShellExtClassFactory *cf;
     try
     {
-      cf = new CShellExtClassFactory(IsEqualIID(rclsid, CLSID_LocalChecksumMenu) != FALSE);
+      cf = new CShellExtClassFactory;
     }
     catch(...) { return E_OUTOFMEMORY; }
     if (!cf)

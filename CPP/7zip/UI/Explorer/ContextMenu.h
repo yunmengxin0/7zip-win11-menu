@@ -30,14 +30,17 @@ class CZipContextMenu Z7_final:
   public IShellExtInit,
   public IExplorerCommand,
   public IEnumExplorerCommand,
+  public IObjectWithSite,
   public CMyUnknownImp
 {
-  Z7_COM_UNKNOWN_IMP_4_MT(
-      IContextMenu,
-      IShellExtInit,
-      IExplorerCommand,
-      IEnumExplorerCommand
-      )
+  Z7_COM_UNKNOWN_IMP_SPEC_MT2(IContextMenu,
+      Z7_COM_QI_ENTRY(IContextMenu)
+      Z7_COM_QI_ENTRY(IShellExtInit)
+      Z7_COM_QI_ENTRY(IExplorerCommand)
+      Z7_COM_QI_ENTRY(IEnumExplorerCommand)
+      Z7_COM_QI_ENTRY(IObjectWithSite))
+  STDMETHOD(SetSite)(IUnknown *site) Z7_override;
+  STDMETHOD(GetSite)(REFIID iid, void **site) Z7_override;
 
   // IShellExtInit
   STDMETHOD(Initialize)(LPCITEMIDLIST pidlFolder, LPDATAOBJECT dataObject, HKEY hkeyProgID) Z7_override;
@@ -109,7 +112,7 @@ public:
 
   void LoadItems(IShellItemArray *psiItemArray);
 
-  CZipContextMenu(bool classicChecksumOnly = false);
+  CZipContextMenu();
   ~CZipContextMenu();
 
   struct CCommandMapItem
@@ -141,7 +144,7 @@ public:
   NWindows::NShell::CFileAttribs _attribs;
 
 private:
-  bool _classicChecksumOnly;
+  CMyComPtr<IUnknown> _site;
   bool _isMenuForFM;
   bool _fileNames_WereReduced;  // = true, if only first 16 items were used in QueryContextMenu()
   bool _dropMode;

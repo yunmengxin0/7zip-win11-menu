@@ -21,6 +21,9 @@ foreach ($name in '7z.dll','7z.exe','7zG.exe','7zFM.exe') {
 }
 Push-Location $menuSource
 try {
+    # Upstream makefiles do not track all header dependencies.
+    & nmake /nologo clean PLATFORM=x64
+    if ($LASTEXITCODE) { throw 'Explorer extension clean failed' }
     & nmake /nologo PLATFORM=x64
     if ($LASTEXITCODE) { throw 'Explorer extension build failed' }
 } finally { Pop-Location }
