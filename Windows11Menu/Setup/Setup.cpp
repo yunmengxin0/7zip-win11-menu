@@ -24,7 +24,6 @@
 #include <cstdio>
 #include <cwctype>
 #include <memory>
-#include <optional>
 #include <string>
 #include <vector>
 
