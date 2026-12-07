@@ -162,7 +162,8 @@ win10 tests:
 */
 
 
-CZipContextMenu::CZipContextMenu():
+CZipContextMenu::CZipContextMenu(bool classicChecksumOnly):
+   _classicChecksumOnly(classicChecksumOnly),
    _isMenuForFM(true),
    _fileNames_WereReduced(true),
    _dropMode(false),
@@ -631,6 +632,15 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
   ODS("### 40")
   CContextMenuInfo ci;
   ci.Load();
+  if (_classicChecksumOnly)
+  {
+    // Explorer also includes our modern commands in the classic menu.
+    // Add only the checksum group there to avoid a second 7-Zip entry.
+    ci.Flags &= NContextMenuFlags::kCRC | NContextMenuFlags::kCRC_Cascaded;
+    if (ci.Flags == 0)
+      return S_OK;
+    ci.Cascaded.Val = false;
+  }
   ODS("### 44")
 
   _elimDup = ci.ElimDup;

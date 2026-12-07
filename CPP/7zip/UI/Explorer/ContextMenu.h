@@ -109,7 +109,7 @@ public:
 
   void LoadItems(IShellItemArray *psiItemArray);
 
-  CZipContextMenu();
+  CZipContextMenu(bool classicChecksumOnly = false);
   ~CZipContextMenu();
 
   struct CCommandMapItem
@@ -141,6 +141,7 @@ public:
   NWindows::NShell::CFileAttribs _attribs;
 
 private:
+  bool _classicChecksumOnly;
   bool _isMenuForFM;
   bool _fileNames_WereReduced;  // = true, if only first 16 items were used in QueryContextMenu()
   bool _dropMode;

@@ -2,7 +2,7 @@
 
 在资源管理器里右键文件或文件夹，直接展开 **7-Zip**，即可打开压缩包、解压到当前位置或同名文件夹，也可以把选中的多个文件添加到一个压缩包。菜单项来自 7-Zip 26.06 的命令列表，会随选区和 7-Zip 菜单设置变化。
 
-26.6.3.0 起，Windows 11 一级 7-Zip 菜单不再显示 CRC SHA 分组及其校验命令。
+26.6.3.0 起，Windows 11 一级 7-Zip 菜单不再显示 CRC SHA。26.6.4.1 起，“显示更多选项”里单独保留 CRC SHA 分组，可展开并执行校验命令；卸载原版 7-Zip 后也能使用。
 
 ![Windows 11 文件右键菜单中的 7-Zip 入口](docs/Explorer-menu.png)
 
@@ -22,13 +22,13 @@
 
 ## 从源码构建
 
-构建机需要 Windows x64、Visual Studio C++ x64 工具链和 Windows SDK，并预先安装 **7-Zip 26.06 x64**。脚本从本仓库编译菜单扩展，从同版本的 7-Zip 安装目录取得压缩程序、语言文件、帮助和自解压模块。打开 x64 Native Tools Command Prompt，在仓库根目录运行以下命令。
+构建机需要 Windows x64、Visual Studio C++ x64 工具链和 Windows SDK，并准备 **7-Zip 26.06 x64** 运行文件。脚本从本仓库编译菜单扩展，从同版本的 7-Zip 安装目录取得压缩程序、语言文件、帮助和自解压模块。打开 x64 Native Tools Command Prompt，在仓库根目录运行以下命令。
 
 ```bat
 powershell -NoProfile -File Windows11Menu\Build.ps1
 ```
 
-默认运行文件目录为 `%ProgramFiles%\7-Zip`。自定义安装位置可传入 `-Runtime "D:\Apps\7-Zip"`。新版本可传入四段式参数，例如 `-Version 26.6.2.0`。
+默认运行文件目录为 `%ProgramFiles%\7-Zip`；该目录不存在时，自动从已安装的本项目应用包获取同版本运行文件。自定义安装位置可传入 `-Runtime "D:\Apps\7-Zip"`。新版本可传入四段式参数，例如 `-Version 26.6.2.0`。
 
 构建脚本在当前用户的个人证书库中创建或复用项目代码签名证书。私钥设为不可导出。签名后的 MSIX 和公钥 CER 位于 `Windows11Menu/dist/`。在其他电脑上自行构建时，首次安装须信任该次构建使用的证书。
 

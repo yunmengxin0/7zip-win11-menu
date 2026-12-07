@@ -8,6 +8,12 @@ $out = Join-Path $PSScriptRoot 'dist'
 $stage = Join-Path ([IO.Path]::GetTempPath()) ("SevenZip-menu-" + [guid]::NewGuid())
 $subject = 'CN=7-Zip Local Menu'
 
+if (!$PSBoundParameters.ContainsKey('Runtime') -and !(Test-Path -LiteralPath $Runtime)) {
+    $installed = Get-AppxPackage -Name Local.SevenZip.ExplorerMenu | Select-Object -First 1
+    if (!$installed) { throw 'Install 7-Zip 26.06 x64 or provide its files with -Runtime.' }
+    $Runtime = $installed.InstallLocation
+}
+
 foreach ($name in '7z.dll','7z.exe','7zG.exe','7zFM.exe') {
     if ((Get-Item -LiteralPath (Join-Path $Runtime $name)).VersionInfo.FileVersion -ne '26.06') {
         throw "Expected the 7-Zip 26.06 x64 runtime in $Runtime"
