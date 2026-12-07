@@ -10,6 +10,14 @@
 
 从对应版本的 Release 下载名称以 `win-x64.zip` 结尾的安装包和同名 `.sha256` 校验文件。解压 ZIP 后，打开其中的 `INSTALL.md`，按步骤执行 `Install.ps1`。包中包含运行所需的 7-Zip 程序、语言文件和公钥证书。[安装、验签与卸载](Windows11Menu/INSTALL.md)
 
+## 打开方式与菜单设置
+
+从 26.6.2.0 开始，安装包会把 7-Zip 注册到 Windows 的“打开方式”。支持的 40 种格式来自原版“工具 → 选项 → 系统”使用的格式资源，构建时自动生成，包含 ZIP、7Z、RAR 等。安装和升级保留现有默认打开程序。
+
+右键压缩包，选择“打开方式 → 选择其他应用 → 7-Zip”。“仅一次”只打开当前文件；需要以后双击也用它时，由你选择“始终”。如果同时安装了原版，列表可能还会出现“7-Zip File Manager”，本包的名称是“7-Zip”。Windows 可能先把新应用列在“更多选项”中。
+
+一级 **7-Zip** 子菜单继续使用原版的命令和显示规则，读取“工具 → 选项 → 7-Zip”中的菜单项目设置。这里的格式联动指使用同一份支持格式列表，并非让“系统”页的关联选择筛掉右键菜单。Windows 已保存的默认应用选择，应通过系统的“打开方式”修改。
+
 ## 从源码构建
 
 构建机需要 Windows x64、Visual Studio C++ x64 工具链和 Windows SDK，并预先安装 **7-Zip 26.06 x64**。脚本从本仓库编译菜单扩展，从同版本的 7-Zip 安装目录取得压缩程序、语言文件、帮助和自解压模块。打开 x64 Native Tools Command Prompt，在仓库根目录运行以下命令。
@@ -34,6 +42,6 @@ powershell -NoProfile -File Windows11Menu\Release.ps1
 
 ## 源码和许可
 
-标签 `upstream-26.06` 对应原始源码包的内容，`v26.6.1.0` 对应首个菜单版本。运行 `git diff upstream-26.06..v26.6.1.0 -- CPP` 可查看对上游 C++ 代码的全部修改。Windows 11 应用包清单和构建、安装、发布脚本位于 `Windows11Menu/`。
+标签 `upstream-26.06` 对应原始源码包的内容，`v26.6.1.0` 对应首个菜单版本，`v26.6.2.0` 增加“打开方式”注册。运行 `git diff upstream-26.06..v26.6.2.0 -- CPP` 可查看对上游 C++ 代码的全部修改。Windows 11 应用包清单和构建、安装、发布脚本位于 `Windows11Menu/`。[26.6.2.0 本机验证记录](docs/verification-26.6.2.0.md)
 
 上游保留各文件的原有许可，包括 LGPL、BSD、公共领域声明和部分 RAR 代码的附加条款。本项目新增脚本及菜单修改采用 LGPL-2.1-or-later。[上游授权说明](DOC/License.txt) · [LGPL 正文](DOC/copying.txt) · [unRAR 条款](DOC/unRarLicense.txt)

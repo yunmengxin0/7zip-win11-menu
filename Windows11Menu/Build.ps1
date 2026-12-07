@@ -1,6 +1,6 @@
 param(
     [string]$Runtime = "$env:ProgramFiles\7-Zip",
-    [version]$Version = '26.6.1.0'
+    [version]$Version
 )
 $ErrorActionPreference = 'Stop'
 $menuSource = Join-Path $PSScriptRoot '..\CPP\7zip\UI\Explorer'
@@ -27,7 +27,9 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $menuSource 'x64\7-zip.dll') -Destination $stage
     [xml]$manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'AppxManifest.xml') -Raw
-    $manifest.Package.Identity.Version = $Version.ToString(4)
+    if ($Version) { $manifest.Package.Identity.Version = $Version.ToString(4) }
+    . (Join-Path $PSScriptRoot 'FileAssociations.ps1')
+    Add-ArchiveFileTypes -Manifest $manifest -Runtime $stage
     $manifest.Save((Join-Path $stage 'AppxManifest.xml'))
     Add-Type -AssemblyName System.Drawing
     $icon = [Drawing.Icon]::ExtractAssociatedIcon((Join-Path $stage '7zFM.exe'))
