@@ -191,6 +191,8 @@ Z7_COMWF_B CZipContextMenu::SetSite(IUnknown *site)
 }
 Z7_COMWF_B CZipContextMenu::GetSite(REFIID iid, void **site)
 {
+  if (!site)
+    return E_POINTER;
   *site = NULL;
   return _site ? _site->QueryInterface(iid, site) : E_FAIL;
 }
@@ -1573,19 +1575,44 @@ static HRESULT LoadPaths(IShellItemArray *psiItemArray, UStringVector &paths)
 }
 
 
+static bool AreStringVectorsEqual(const UStringVector &a, const UStringVector &b)
+{
+  if (a.Size() != b.Size())
+    return false;
+  for (unsigned i = 0; i < a.Size(); i++)
+    if (a[i] != b[i])
+      return false;
+  return true;
+}
+
 void CZipExplorerCommand::LoadItems(IShellItemArray *psiItemArray)
 {
+  UStringVector paths;
+  if (LoadPaths(psiItemArray, paths) != S_OK)
+  {
+    SubCommands.Clear();
+    CurrentSubCommand = 0;
+    _fileNames.Clear();
+    return;
+  }
+  if (paths.IsEmpty())
+  {
+    SubCommands.Clear();
+    CurrentSubCommand = 0;
+    _fileNames.Clear();
+    return;
+  }
+  if (!SubCommands.IsEmpty() && AreStringVectorsEqual(paths, _fileNames))
+  {
+    CurrentSubCommand = 0;
+    return;
+  }
+
   SubCommands.Clear();
   CurrentSubCommand = 0;
   _isMenuForFM = false;
   _attribs.Clear();
-  _fileNames.Clear();
-  {
-    UStringVector paths;
-    if (LoadPaths(psiItemArray, paths) != S_OK)
-      return;
-    _fileNames = paths;
-  }
+  _fileNames = paths;
   for (unsigned i = 0; i < _fileNames.Size(); i++)
   {
     if (NFind::DoesDirExist(us2fs(_fileNames[i])))
@@ -1719,17 +1746,41 @@ Z7_COMWF_B CZipExplorerCommand::GetCanonicalName(GUID *pguidCommandName)
 }
 
 
-Z7_COMWF_B CZipExplorerCommand::GetState(IShellItemArray * /* psiItemArray */, BOOL /* fOkToBeSlow */, EXPCMDSTATE *pCmdState)
+Z7_COMWF_B CZipExplorerCommand::GetState(IShellItemArray *psiItemArray, BOOL fOkToBeSlow, EXPCMDSTATE *pCmdState)
 {
   // COM_TRY_BEGIN
   ODS("- GetState()")
+  if (!pCmdState)
+    return E_POINTER;
   // The classic Explorer command adapter supplies an IOleWindow site.
   // Its modern flyout supplies only IServiceProvider. Keep the native
   // IContextMenu entry in the classic host and suppress its modern copy.
   CMyComPtr<IOleWindow> classicHost;
-  *pCmdState = IsRoot && _site
-      && SUCCEEDED(_site->QueryInterface(IID_PPV_ARGS(&classicHost)))
-      ? ECS_HIDDEN : ECS_ENABLED;
+  if (IsRoot && _site
+      && SUCCEEDED(_site->QueryInterface(IID_PPV_ARGS(&classicHost))))
+  {
+    *pCmdState = ECS_HIDDEN;
+    return S_OK;
+  }
+  if (IsRoot && psiItemArray)
+  {
+    UStringVector paths;
+    if (LoadPaths(psiItemArray, paths) != S_OK || paths.IsEmpty())
+    {
+      *pCmdState = ECS_HIDDEN;
+      return S_OK;
+    }
+    if (fOkToBeSlow)
+    {
+      LoadItems(psiItemArray);
+      if (SubCommands.IsEmpty())
+      {
+        *pCmdState = ECS_HIDDEN;
+        return S_OK;
+      }
+    }
+  }
+  *pCmdState = ECS_ENABLED;
   return S_OK;
   // COM_TRY_END
 }
@@ -1788,6 +1839,8 @@ Z7_COMWF_B CZipExplorerCommand::EnumSubCommands(IEnumExplorerCommand **ppEnum)
 {
   ODS("- EnumSubCommands()")
   // COM_TRY_BEGIN
+  if (!ppEnum)
+    return E_POINTER;
   *ppEnum = NULL;
 
   if (!_commandMap_Cur.IsEmpty() && _commandMap_Cur[0].IsSubMenu())
@@ -1802,8 +1855,8 @@ Z7_COMWF_B CZipExplorerCommand::EnumSubCommands(IEnumExplorerCommand **ppEnum)
       return E_NOTIMPL;
     }
   }
- 
-  // shellExt->
+
+  CurrentSubCommand = 0;
   return QueryInterface(IID_IEnumExplorerCommand, (void **)ppEnum);
 
   // return S_OK;

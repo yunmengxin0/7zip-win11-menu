@@ -183,15 +183,20 @@ try {
     $manifest.Save((Join-Path $stage 'AppxManifest.xml'))
 
     Add-Type -AssemblyName System.Drawing
-    $icon = [Drawing.Icon]::ExtractAssociatedIcon((Join-Path $stage '7zFM.exe'))
-    $bitmap = $icon.ToBitmap()
     $setupStage = Join-Path ([IO.Path]::GetTempPath()) ("SevenZip-setup-" + [guid]::NewGuid())
     [void][IO.Directory]::CreateDirectory($setupStage)
     $icoPath = Join-Path $setupStage '7z.ico'
-    try {
+    $fmIcoSource = Join-Path $PSScriptRoot '..\CPP\7zip\UI\FileManager\FM.ico'
+    if (Test-Path -LiteralPath $fmIcoSource) {
+        Copy-Item -LiteralPath $fmIcoSource -Destination $icoPath -Force
+        $icon = [Drawing.Icon]::new($fmIcoSource, 48, 48)
+    } else {
+        $icon = [Drawing.Icon]::ExtractAssociatedIcon((Join-Path $stage '7zFM.exe'))
         $icoStream = [IO.File]::Create($icoPath)
         try { $icon.Save($icoStream) } finally { $icoStream.Dispose() }
-
+    }
+    $bitmap = $icon.ToBitmap()
+    try {
         foreach ($size in 44,150) {
             $logoName = if ($size -eq 44) { 'SmallLogo.png' } else { 'Logo.png' }
             $logo = [Drawing.Bitmap]::new($size, $size, [Drawing.Imaging.PixelFormat]::Format32bppArgb)

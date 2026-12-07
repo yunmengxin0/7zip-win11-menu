@@ -2,6 +2,10 @@ param(
     [string]$Publisher = 'CN=7-Zip Local Menu'
 )
 $ErrorActionPreference = 'Stop'
+$osBuild = [Environment]::OSVersion.Version.Build
+if ([Environment]::OSVersion.Version.Major -lt 10 -or ([Environment]::OSVersion.Version.Major -eq 10 -and $osBuild -lt 22000)) {
+    throw "This package requires Windows 11 (Build 22000 or later). Current OS build: $osBuild."
+}
 $payload = $PSScriptRoot
 if (!(Test-Path -LiteralPath (Join-Path $payload '7-Zip-Menu-x64.msix'))) {
     $payload = Join-Path $PSScriptRoot 'dist'
