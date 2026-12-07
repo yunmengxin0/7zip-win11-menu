@@ -1593,15 +1593,18 @@ void CZipExplorerCommand::LoadItems(IShellItemArray *psiItemArray)
   if (FAILED(res))
     return /* res */;
 
-  CZipExplorerCommand *crcHandler = NULL;
   CZipExplorerCommand *openHandler = NULL;
 
-  bool useCascadedCrc = true; // false;
   bool useCascadedOpen = true; // false;
 
   for (unsigned i = 0; i < _commandMap.Size(); i++)
   {
     const CCommandMapItem &cmi = _commandMap[i];
+
+    // Omit checksum commands from the Windows 11 menu.
+    if (cmi.CtxCommandType == CtxCommandType_CrcRoot ||
+        cmi.CtxCommandType == CtxCommandType_CrcChild)
+      continue;
 
     if (cmi.IsPopup)
       if (!cmi.IsSubMenu())
@@ -1616,14 +1619,9 @@ void CZipExplorerCommand::LoadItems(IShellItemArray *psiItemArray)
     shellExt->_elimDup = _elimDup;
     shellExt->_writeZone = _writeZone;
 
-    if (cmi.CtxCommandType == CtxCommandType_CrcRoot && !useCascadedCrc)
-      shellExt->IsSeparator = true;
-
     {
       CZipExplorerCommand *handler = this;
-      if (cmi.CtxCommandType == CtxCommandType_CrcChild && crcHandler)
-        handler = crcHandler;
-      else if (cmi.CtxCommandType == CtxCommandType_OpenChild && openHandler)
+      if (cmi.CtxCommandType == CtxCommandType_OpenChild && openHandler)
         handler = openHandler;
       handler->SubCommands.AddNew() = shellExt;
     }
@@ -1632,8 +1630,6 @@ void CZipExplorerCommand::LoadItems(IShellItemArray *psiItemArray)
 
     ODS_U(cmi.UserString)
 
-    if (cmi.CtxCommandType == CtxCommandType_CrcRoot && useCascadedCrc)
-      crcHandler = shellExt;
     if (cmi.CtxCommandType == CtxCommandType_OpenRoot && useCascadedOpen)
     {
       // ODS("cmi.CtxCommandType == CtxCommandType_OpenRoot");
