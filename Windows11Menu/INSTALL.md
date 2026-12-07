@@ -4,7 +4,7 @@
 
 ## 推荐方式：单文件一键安装（无需解压或命令行）
 
-1. 直接运行 **`7-Zip-Menu-26.6.6.1-win-x64-Setup.exe`**。
+1. 直接运行 **`7-Zip-Menu-26.6.6.2-win-x64-Setup.exe`**。
    - 首次下载运行时，若 Windows SmartScreen 弹出“Windows 已保护你的电脑”，点击 **更多信息 → 仍要运行**（因使用项目自签名证书，尚未购买商业公信证书）。
 2. 在安装向导中点击 **一键安装 7-Zip**：
    - **冲突检测**：若本机已安装原版 7-Zip，向导会主动提示，可选择“先卸载旧版再安装（推荐，避免双入口）”或“保留旧版并存”。
@@ -32,15 +32,15 @@
 `Setup.exe` 也支持命令行参数：
 
 ```powershell
-.\7-Zip-Menu-26.6.6.1-win-x64-Setup.exe --status
-.\7-Zip-Menu-26.6.6.1-win-x64-Setup.exe --install --quiet
-.\7-Zip-Menu-26.6.6.1-win-x64-Setup.exe --uninstall --remove-cert --quiet
+.\7-Zip-Menu-26.6.6.2-win-x64-Setup.exe --status
+.\7-Zip-Menu-26.6.6.2-win-x64-Setup.exe --install --quiet
+.\7-Zip-Menu-26.6.6.2-win-x64-Setup.exe --uninstall --remove-cert --quiet
 ```
 
 如果你下载的是完整 ZIP 包并希望手动核验并运行脚本，可在解压目录中运行：
 
 ```powershell
-Get-FileHash .\7-Zip-Menu-26.6.6.1-win-x64.zip
+Get-FileHash .\7-Zip-Menu-26.6.6.2-win-x64.zip
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install.ps1
 ```
 

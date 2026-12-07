@@ -388,24 +388,104 @@ RESOLUTION
   pop-up menu  item in the wID member of the MENUITEMINFO structure.
 */
 
+static HBITMAP CreateMenuIconBitmap()
+{
+  int cx = ::GetSystemMetrics(SM_CXSMICON);
+  int cy = ::GetSystemMetrics(SM_CYSMICON);
+  if (cx < 16) cx = 16;
+  if (cy < 16) cy = 16;
+
+  HICON hIcon = (HICON)::LoadImageW(g_hInstance, L"IDI_ICON", IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
+  if (!hIcon)
+    return NULL;
+
+  BITMAPINFO bmi;
+  memset(&bmi, 0, sizeof(bmi));
+  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+  bmi.bmiHeader.biWidth = cx;
+  bmi.bmiHeader.biHeight = -cy; // top-down
+  bmi.bmiHeader.biPlanes = 1;
+  bmi.bmiHeader.biBitCount = 32;
+  bmi.bmiHeader.biCompression = BI_RGB;
+
+  DWORD *bitsBlack = NULL;
+  DWORD *bitsWhite = NULL;
+  HBITMAP hbmBlack = ::CreateDIBSection(NULL, &bmi, DIB_RGB_COLORS, (void **)&bitsBlack, NULL, 0);
+  HBITMAP hbmWhite = ::CreateDIBSection(NULL, &bmi, DIB_RGB_COLORS, (void **)&bitsWhite, NULL, 0);
+  HDC hdcBlack = ::CreateCompatibleDC(NULL);
+  HDC hdcWhite = ::CreateCompatibleDC(NULL);
+
+  if (!hbmBlack || !hbmWhite || !bitsBlack || !bitsWhite || !hdcBlack || !hdcWhite)
+  {
+    if (hdcBlack) ::DeleteDC(hdcBlack);
+    if (hdcWhite) ::DeleteDC(hdcWhite);
+    if (hbmBlack) ::DeleteObject(hbmBlack);
+    if (hbmWhite) ::DeleteObject(hbmWhite);
+    ::DestroyIcon(hIcon);
+    return NULL;
+  }
+
+  const size_t pixelCount = (size_t)cx * (size_t)cy;
+  memset(bitsBlack, 0x00, pixelCount * sizeof(DWORD));
+  for (size_t i = 0; i < pixelCount; i++)
+    bitsWhite[i] = 0x00FFFFFF;
+
+  HGDIOBJ oldBlack = ::SelectObject(hdcBlack, hbmBlack);
+  HGDIOBJ oldWhite = ::SelectObject(hdcWhite, hbmWhite);
+  ::DrawIconEx(hdcBlack, 0, 0, hIcon, cx, cy, 0, NULL, DI_NORMAL);
+  ::DrawIconEx(hdcWhite, 0, 0, hIcon, cx, cy, 0, NULL, DI_NORMAL);
+  ::GdiFlush();
+
+  // Recover exact premultiplied alpha from black/white background difference,
+  // which works cleanly for both AND-mask indexed icons (FM.ico) and 32bpp icons.
+  for (size_t i = 0; i < pixelCount; i++)
+  {
+    const DWORD pb = bitsBlack[i];
+    const DWORD pw = bitsWhite[i];
+    int rb = (int)((pb >> 16) & 0xFF);
+    int gb = (int)((pb >> 8) & 0xFF);
+    int bb = (int)(pb & 0xFF);
+    const int rw = (int)((pw >> 16) & 0xFF);
+    const int gw = (int)((pw >> 8) & 0xFF);
+    const int bw = (int)(pw & 0xFF);
+
+    const int diff = ((rw - rb) + (gw - gb) + (bw - bb)) / 3;
+    int a = 255 - diff;
+    if (a < 0) a = 0;
+    if (a > 255) a = 255;
+    if (rb > a) rb = a;
+    if (gb > a) gb = a;
+    if (bb > a) bb = a;
+    bitsBlack[i] = ((DWORD)a << 24) | ((DWORD)rb << 16) | ((DWORD)gb << 8) | (DWORD)bb;
+  }
+
+  ::SelectObject(hdcBlack, oldBlack);
+  ::SelectObject(hdcWhite, oldWhite);
+  ::DeleteDC(hdcBlack);
+  ::DeleteDC(hdcWhite);
+  ::DeleteObject(hbmWhite);
+  ::DestroyIcon(hIcon);
+  return hbmBlack;
+}
+
 static void MyInsertMenu(CMenu &menu, unsigned pos, UINT id, const UString &s, HBITMAP bitmap)
 {
   if (!menu)
     return;
-  CMenuItem mi;
-  mi.fType = MFT_STRING;
-  mi.fMask = MIIM_TYPE | MIIM_ID;
+  MENUITEMINFOW mii;
+  memset(&mii, 0, sizeof(mii));
+  mii.cbSize = sizeof(mii);
+  mii.fMask = MIIM_FTYPE | MIIM_STRING | MIIM_ID;
+  mii.fType = MFT_STRING;
+  mii.wID = id;
+  mii.dwTypeData = (LPWSTR)(LPCWSTR)s;
   if (bitmap)
-    mi.fMask |= MIIM_CHECKMARKS;
-  mi.wID = id;
-  mi.StringValue = s;
-  mi.hbmpUnchecked = bitmap;
-  // mi.hbmpChecked = bitmap; // do we need hbmpChecked ???
-  if (!menu.InsertItem(pos, true, mi))
+  {
+    mii.fMask |= MIIM_BITMAP;
+    mii.hbmpItem = bitmap;
+  }
+  if (!::InsertMenuItemW((HMENU)menu, pos, TRUE, &mii))
     throw 20190816;
-
-  // SetMenuItemBitmaps also works
-  // ::SetMenuItemBitmaps(menu, pos, MF_BYPOSITION, bitmap, NULL);
 }
 
 
@@ -425,17 +505,20 @@ static void MyAddSubMenu(
   if (!menu)
     return;
 
-  CMenuItem mi;
-  mi.fType = MFT_STRING;
-  mi.fMask = MIIM_SUBMENU | MIIM_TYPE | MIIM_ID;
+  MENUITEMINFOW mii;
+  memset(&mii, 0, sizeof(mii));
+  mii.cbSize = sizeof(mii);
+  mii.fMask = MIIM_SUBMENU | MIIM_FTYPE | MIIM_STRING | MIIM_ID;
+  mii.fType = MFT_STRING;
+  mii.wID = id;
+  mii.hSubMenu = hSubMenu;
+  mii.dwTypeData = (LPWSTR)(LPCWSTR)s;
   if (bitmap)
-    mi.fMask |= MIIM_CHECKMARKS;
-  mi.wID = id;
-  mi.hSubMenu = hSubMenu;
-  mi.hbmpUnchecked = bitmap;
-  
-  mi.StringValue = s;
-  if (!menu.InsertItem(pos, true, mi))
+  {
+    mii.fMask |= MIIM_BITMAP;
+    mii.hbmpItem = bitmap;
+  }
+  if (!::InsertMenuItemW((HMENU)menu, pos, TRUE, &mii))
     throw 20190817;
 }
 
@@ -650,11 +733,15 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
   _writeZone = ci.WriteZone;
 
   HBITMAP bitmap = NULL;
-  if (ci.MenuIcons.Val)
+  if (ci.MenuIcons.Val && hMenu)
   {
     ODS("### 45")
     if (!_bitmap)
-      _bitmap = ::LoadBitmap(g_hInstance, MAKEINTRESOURCE(IDB_MENU_LOGO));
+    {
+      _bitmap = CreateMenuIconBitmap();
+      if (!_bitmap)
+        _bitmap = ::LoadBitmap(g_hInstance, MAKEINTRESOURCE(IDB_MENU_LOGO));
+    }
     bitmap = _bitmap;
   }
 

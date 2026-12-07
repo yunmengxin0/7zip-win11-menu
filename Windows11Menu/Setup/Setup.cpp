@@ -1344,7 +1344,152 @@ bool ExtractAndVerifyPayloads(TempDir& temp, std::wstring& msixPath, std::wstrin
     return true;
 }
 
-bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPath, const CertDetails& certDetails, std::wstring& err)
+class SingleInstanceGuard
+{
+public:
+    bool Acquire()
+    {
+        h_ = CreateMutexW(nullptr, FALSE, L"Local\\SevenZipWin11MenuSetupMutex");
+        if (!h_) return true;
+        if (GetLastError() == ERROR_ALREADY_EXISTS)
+        {
+            CloseHandle(h_);
+            h_ = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    ~SingleInstanceGuard()
+    {
+        if (h_) CloseHandle(h_);
+    }
+
+private:
+    HANDLE h_ = nullptr;
+};
+
+struct ProgressTaskState
+{
+    std::wstring instruction;
+    std::wstring statusText;
+    bool (*workFn)(ProgressTaskState* state, void* userData, std::wstring& err) = nullptr;
+    void* userData = nullptr;
+    bool ok = false;
+    std::wstring err;
+    HANDLE thread = nullptr;
+    CRITICAL_SECTION lock = {};
+    bool statusDirty = false;
+    std::wstring pendingStatus;
+    volatile LONG done = 0;
+    bool closing = false;
+};
+
+void SetProgressStatus(ProgressTaskState* state, const wchar_t* text)
+{
+    if (!state || !text) return;
+    EnterCriticalSection(&state->lock);
+    state->pendingStatus = text;
+    state->statusDirty = true;
+    LeaveCriticalSection(&state->lock);
+}
+
+HRESULT CALLBACK ProgressDialogCallback(HWND hwnd, UINT msg, WPARAM, LPARAM, LONG_PTR lpRefData)
+{
+    auto* state = reinterpret_cast<ProgressTaskState*>(lpRefData);
+    if (!state) return S_OK;
+
+    if (msg == TDN_CREATED)
+    {
+        // Disable close button while deployment runs to avoid half-finished UI state.
+        HMENU sysMenu = GetSystemMenu(hwnd, FALSE);
+        if (sysMenu) EnableMenuItem(sysMenu, SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+        SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_MARQUEE, TRUE, 30);
+
+        state->thread = CreateThread(
+            nullptr,
+            0,
+            [](LPVOID p) -> DWORD {
+                auto* s = static_cast<ProgressTaskState*>(p);
+                HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+                s->ok = s->workFn(s, s->userData, s->err);
+                if (SUCCEEDED(hr)) CoUninitialize();
+                InterlockedExchange(&s->done, 1);
+                return 0;
+            },
+            state,
+            0,
+            nullptr);
+        if (!state->thread)
+        {
+            state->ok = false;
+            state->err = L"无法启动安装工作线程。";
+            InterlockedExchange(&state->done, 1);
+        }
+    }
+    else if (msg == TDN_TIMER)
+    {
+        std::wstring nextStatus;
+        bool hasStatus = false;
+        EnterCriticalSection(&state->lock);
+        if (state->statusDirty)
+        {
+            nextStatus = state->pendingStatus;
+            state->statusDirty = false;
+            hasStatus = true;
+        }
+        LeaveCriticalSection(&state->lock);
+
+        if (hasStatus)
+            SendMessageW(hwnd, TDM_UPDATE_ELEMENT_TEXT, TDE_CONTENT, reinterpret_cast<LPARAM>(nextStatus.c_str()));
+
+        if (InterlockedCompareExchange(&state->done, 0, 0) != 0 && !state->closing)
+        {
+            state->closing = true;
+            SendMessageW(hwnd, TDM_CLICK_BUTTON, IDOK, 0);
+        }
+    }
+    return S_OK;
+}
+
+bool RunWithProgressDialog(
+    const std::wstring& instruction,
+    const std::wstring& initialStatus,
+    bool (*workFn)(ProgressTaskState* state, void* userData, std::wstring& err),
+    void* userData,
+    std::wstring& err)
+{
+    ProgressTaskState state;
+    InitializeCriticalSection(&state.lock);
+    state.instruction = instruction;
+    state.statusText = initialStatus;
+    state.workFn = workFn;
+    state.userData = userData;
+
+    TASKDIALOGCONFIG cfg = {};
+    cfg.cbSize = sizeof(cfg);
+    cfg.hInstance = GetModuleHandleW(nullptr);
+    cfg.dwFlags = TDF_SHOW_MARQUEE_PROGRESS_BAR | TDF_CALLBACK_TIMER | TDF_SIZE_TO_CONTENT;
+    cfg.dwCommonButtons = 0;
+    cfg.pszWindowTitle = kAppTitle;
+    cfg.pszMainIcon = MAKEINTRESOURCEW(IDI_APP_ICON);
+    cfg.pszMainInstruction = state.instruction.c_str();
+    cfg.pszContent = state.statusText.c_str();
+    cfg.pfCallback = ProgressDialogCallback;
+    cfg.lpCallbackData = reinterpret_cast<LONG_PTR>(&state);
+
+    TaskDialogIndirect(&cfg, nullptr, nullptr, nullptr);
+    if (state.thread)
+    {
+        WaitForSingleObject(state.thread, INFINITE);
+        CloseHandle(state.thread);
+    }
+    DeleteCriticalSection(&state.lock);
+    err = state.err;
+    return state.ok;
+}
+
+bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPath, const CertDetails& certDetails, std::wstring& err, ProgressTaskState* progress = nullptr)
 {
     std::wstring osDesc;
     if (!CheckWindows11OrLater(osDesc))
@@ -1355,6 +1500,7 @@ bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPat
 
     if (!IsCertTrustedInTrustedPeople(certDetails.thumbprint))
     {
+        SetProgressStatus(progress, L"正在请求管理员授权以信任安装包签名证书，请在 UAC 窗口中点击“是”...");
         DWORD helperExit = 1;
         if (IsProcessElevated())
         {
@@ -1373,6 +1519,7 @@ bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPat
         }
     }
 
+    SetProgressStatus(progress, L"正在验证 Windows 签名信任状态...");
     DWORD trustStatus = 0;
     if (!VerifyMsixTrust(msixPath, trustStatus))
     {
@@ -1380,6 +1527,7 @@ bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPat
         return false;
     }
 
+    SetProgressStatus(progress, L"正在为当前用户部署 7-Zip Windows 11 右键菜单（MSIX），请稍候...");
     DeployResult dep = InstallMsixPackage(msixPath);
     if (!dep.ok)
     {
@@ -1391,8 +1539,9 @@ bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPat
     return true;
 }
 
-bool PerformUninstallCore(bool removeCert, const CertDetails& certDetails, std::wstring& err)
+bool PerformUninstallCore(bool removeCert, const CertDetails& certDetails, std::wstring& err, ProgressTaskState* progress = nullptr)
 {
+    SetProgressStatus(progress, L"正在从当前用户移除 7-Zip Windows 11 右键菜单...");
     DeployResult dep = UninstallMsixPackages();
     if (!dep.ok)
     {
@@ -1402,6 +1551,7 @@ bool PerformUninstallCore(bool removeCert, const CertDetails& certDetails, std::
 
     if (removeCert && IsCertTrustedInTrustedPeople(certDetails.thumbprint))
     {
+        SetProgressStatus(progress, L"正在请求管理员授权以清理本机签名证书...");
         DWORD helperExit = 1;
         if (IsProcessElevated())
         {
@@ -1426,6 +1576,13 @@ bool PerformUninstallCore(bool removeCert, const CertDetails& certDetails, std::
 
 int RunInteractiveGui()
 {
+    SingleInstanceGuard guard;
+    if (!guard.Acquire())
+    {
+        ShowInfoDialog(L"安装程序已在运行", L"另一个 7-Zip Windows 11 右键菜单安装程序实例正在运行，请先完成或关闭该窗口。");
+        return 0;
+    }
+
     std::wstring osDesc;
     if (!CheckWindows11OrLater(osDesc))
     {
@@ -1464,11 +1621,11 @@ int RunInteractiveGui()
     content += certTrusted
         ? L"已受本机信任（本次安装/升级无需管理员 UAC 提示）\n"
         : L"首次安装需在 UAC 提示中点“是”以信任本包签名证书（仅提权导证书，程序仍安装到当前登录用户）\n";
-    content += L"• 证书指纹：" + certDetails.thumbprint + L"\n";
+    content += L"• 证书指纹：" + certDetails.thumbprint;
 
     if (hasClassic)
     {
-        content += L"\n⚠ 检测到本机已安装原版 7-Zip：";
+        content += L"\n\n⚠ 检测到本机已安装原版 7-Zip：";
         for (size_t i = 0; i < classics.size(); ++i)
         {
             if (i > 0) content += L"；";
@@ -1580,15 +1737,26 @@ int RunInteractiveGui()
             }
         }
 
-        TempDir temp;
-        std::wstring msixPath, cerPath;
-        if (!ExtractAndVerifyPayloads(temp, msixPath, cerPath, certDetails, err))
+        struct InstallWorkCtx
         {
-            ShowErrorDialog(L"校验安装包失败", err);
-            return 1;
-        }
+            CertDetails* certDetails;
+        } installCtx{ &certDetails };
 
-        if (!PerformInstallCore(msixPath, cerPath, certDetails, err))
+        bool installedOk = RunWithProgressDialog(
+            isInstalled ? L"正在升级 7-Zip Windows 11 右键菜单..." : L"正在安装 7-Zip Windows 11 右键菜单...",
+            L"正在释放并校验内置安装包与签名证书...",
+            [](ProgressTaskState* progress, void* p, std::wstring& outErr) -> bool {
+                auto* ctx = static_cast<InstallWorkCtx*>(p);
+                TempDir temp;
+                std::wstring msixPath, cerPath;
+                if (!ExtractAndVerifyPayloads(temp, msixPath, cerPath, *ctx->certDetails, outErr))
+                    return false;
+                return PerformInstallCore(msixPath, cerPath, *ctx->certDetails, outErr, progress);
+            },
+            &installCtx,
+            err);
+
+        if (!installedOk)
         {
             ShowErrorDialog(L"安装未完成", err);
             return 1;
@@ -1659,7 +1827,23 @@ int RunInteractiveGui()
             return 0;
 
         bool removeCert = (uChoice == kBtnUninstAndCert);
-        if (!PerformUninstallCore(removeCert, certDetails, err))
+        struct UninstallWorkCtx
+        {
+            bool removeCert;
+            const CertDetails* certDetails;
+        } uninstallCtx{ removeCert, &certDetails };
+
+        bool uninstalledOk = RunWithProgressDialog(
+            L"正在卸载 7-Zip Windows 11 右键菜单...",
+            L"正在从当前用户移除应用，请稍候...",
+            [](ProgressTaskState* progress, void* p, std::wstring& outErr) -> bool {
+                auto* ctx = static_cast<UninstallWorkCtx*>(p);
+                return PerformUninstallCore(ctx->removeCert, *ctx->certDetails, outErr, progress);
+            },
+            &uninstallCtx,
+            err);
+
+        if (!uninstalledOk)
         {
             ShowErrorDialog(L"卸载未完成", err);
             return 1;
@@ -1747,6 +1931,12 @@ int RunCliMode(int argc, wchar_t** argv)
 
     if (modeInstall)
     {
+        SingleInstanceGuard guard;
+        if (!guard.Acquire())
+        {
+            WriteCliLine(L"ERROR: Another Setup.exe instance is already running.");
+            return 1;
+        }
         auto classics = DetectClassicSevenZip();
         if (!classics.empty())
             WriteCliLine(L"WARN: Classic 7-Zip detected (" + std::to_wstring(classics.size()) + L"); run Setup.exe without --install for guided classic removal.");
@@ -1770,6 +1960,12 @@ int RunCliMode(int argc, wchar_t** argv)
 
     if (modeUninstall)
     {
+        SingleInstanceGuard guard;
+        if (!guard.Acquire())
+        {
+            WriteCliLine(L"ERROR: Another Setup.exe instance is already running.");
+            return 1;
+        }
         if (!PerformUninstallCore(removeCert, certDetails, err))
         {
             WriteCliLine(L"ERROR: " + err);
