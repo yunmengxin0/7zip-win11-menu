@@ -1,0 +1,31 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="7-Zip $(var.UpstreamVersion) Windows 11 Menu (MSI)" Manufacturer="7-Zip Local Menu"
+           Version="$(var.InstallerVersion)" Language="1033" Scope="perUser" InstallerVersion="500"
+           UpgradeCode="{8E845666-D44C-4A3C-9F37-E4C8308D2B12}">
+    <MajorUpgrade Schedule="afterInstallInitialize" DowngradeErrorMessage="A newer version is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="WrapperDir" Name="SevenZipMenuInstaller">
+        <Component Id="SetupDriver" Guid="{CF09994D-9D78-42CA-8912-C69B6BD7EF68}">
+          <File Id="MenuSetupExe" Source="$(var.SetupExe)" />
+          <RegistryValue Root="HKCU" Key="Software\7-Zip\Windows11Menu\Msi" Name="Installed"
+                         Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+    <Feature Id="MenuProduct" Title="7-Zip Windows 11 Menu">
+      <ComponentRef Id="SetupDriver" />
+    </Feature>
+    <CustomAction Id="InstallMenuAppx" FileRef="MenuSetupExe" ExeCommand="--install --quiet"
+                  Execute="deferred" Impersonate="yes" Return="check" />
+    <CustomAction Id="UninstallMenuAppx" FileRef="MenuSetupExe" ExeCommand="--uninstall --quiet"
+                  Execute="deferred" Impersonate="yes" Return="check" />
+    <InstallExecuteSequence>
+      <Custom Action="InstallMenuAppx" Before="InstallFinalize" Condition="NOT Installed AND NOT (REMOVE ~= &quot;ALL&quot;)" />
+      <!-- 升级时保留旧菜单包，由新安装器原位更新。 -->
+      <Custom Action="UninstallMenuAppx" Before="RemoveFiles"
+              Condition="Installed AND REMOVE ~= &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+  </Package>
+</Wix>

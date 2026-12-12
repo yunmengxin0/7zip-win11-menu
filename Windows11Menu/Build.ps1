@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string]$Runtime = "$env:ProgramFiles\7-Zip",
     [version]$Version,
     [string]$Publisher = 'CN=7-Zip Local Menu',
@@ -8,13 +8,34 @@ param(
     [string[]]$TimestampUrls = @('http://timestamp.digicert.com', 'http://timestamp.sectigo.com'),
     [switch]$NoTimestamp,
     [switch]$RequireTimestamp,
+    [string]$WixPath = 'wix',
     [switch]$SkipSetup
 )
 $ErrorActionPreference = 'Stop'
-$menuSource = Join-Path $PSScriptRoot '..\CPP\7zip\UI\Explorer'
-$setupSource = Join-Path $PSScriptRoot 'Setup'
-$out = Join-Path $PSScriptRoot 'dist'
-$stage = Join-Path ([IO.Path]::GetTempPath()) ("SevenZip-menu-" + [guid]::NewGuid())
+$dist = Join-Path $PSScriptRoot 'dist'
+$work = Join-Path ([IO.Path]::GetTempPath()) ('SevenZip-build-' + [guid]::NewGuid())
+$source = Join-Path $work 'source'
+$stage = Join-Path $work 'package'
+$setupStage = Join-Path $work 'setup'
+$out = Join-Path $work 'out'
+. (Join-Path $PSScriptRoot 'PackageValidation.ps1')
+. (Join-Path $PSScriptRoot 'SourceProvenance.ps1')
+. (Join-Path $PSScriptRoot 'ReleasePublication.ps1')
+if ($NoTimestamp -and $RequireTimestamp) { throw '-NoTimestamp and -RequireTimestamp cannot be combined.' }
+Invoke-WithArtifactStore $dist 'dist' {}
+$tools = 'nmake','cl','link','rc','makepri','makeappx','signtool'
+foreach ($tool in $tools) {
+    if (!(Get-Command $tool -CommandType Application -ErrorAction SilentlyContinue)) {
+        throw "Missing build tool: $tool. Open an x64 Visual Studio developer shell with the Windows SDK."
+    }
+}
+if (!$SkipSetup) {
+    $wix = (Get-Command $WixPath -CommandType Application -ErrorAction Stop).Source
+}
+$repo = Split-Path $PSScriptRoot -Parent
+$buildInputs = @(Get-BuildInputs $repo)
+$sourceIdentity = Get-BuildSourceIdentity -Repo $repo -Inputs $buildInputs
+$upstreamVersion = Get-UpstreamVersion $repo
 
 function Test-CertExportable {
     param([System.Security.Cryptography.X509Certificates.X509Certificate2]$Cert)
@@ -76,24 +97,9 @@ function Invoke-CodeSign {
 
 if (!$PSBoundParameters.ContainsKey('Runtime') -and !(Test-Path -LiteralPath $Runtime)) {
     $installed = Get-AppxPackage -Name Local.SevenZip.ExplorerMenu | Select-Object -First 1
-    if (!$installed) { throw 'Install 7-Zip 26.06 x64 or provide its files with -Runtime.' }
+    if (!$installed) { throw "Install 7-Zip $upstreamVersion x64 or provide its files with -Runtime." }
     $Runtime = $installed.InstallLocation
 }
-
-foreach ($name in '7z.dll','7z.exe','7zG.exe','7zFM.exe') {
-    if ((Get-Item -LiteralPath (Join-Path $Runtime $name)).VersionInfo.FileVersion -ne '26.06') {
-        throw "Expected the 7-Zip 26.06 x64 runtime in $Runtime"
-    }
-}
-
-Push-Location $menuSource
-try {
-    # Upstream makefiles do not track all header dependencies.
-    & nmake /nologo clean PLATFORM=x64
-    if ($LASTEXITCODE) { throw 'Explorer extension clean failed' }
-    & nmake /nologo PLATFORM=x64
-    if ($LASTEXITCODE) { throw 'Explorer extension build failed' }
-} finally { Pop-Location }
 
 function Get-UserCodeSigningCerts {
     $store = [System.Security.Cryptography.X509Certificates.X509Store]::new('My', 'CurrentUser')
@@ -165,28 +171,50 @@ if ($PfxPath) {
     }
 }
 
-[void][IO.Directory]::CreateDirectory($stage)
-[void][IO.Directory]::CreateDirectory($out)
 try {
-    foreach ($name in '7z.dll','7z.exe','7zG.exe','7zFM.exe','7z.sfx','7zCon.sfx','7-zip.chm','License.txt','Lang') {
+    [void][IO.Directory]::CreateDirectory($stage)
+    [void][IO.Directory]::CreateDirectory($setupStage)
+    [void][IO.Directory]::CreateDirectory($out)
+    foreach ($name in (@(Get-RuntimeRootFiles) + 'Lang')) {
         Copy-Item -LiteralPath (Join-Path $Runtime $name) -Destination $stage -Recurse
     }
+    foreach ($name in '7z.dll','7z.exe','7zG.exe','7zFM.exe') {
+        $binary = Get-Item -LiteralPath (Join-Path $stage $name)
+        if ($binary.VersionInfo.FileVersion -ne $upstreamVersion -or (Get-PortableExecutableMachine $binary.FullName) -ne 0x8664) {
+            throw "Expected the 7-Zip $upstreamVersion x64 runtime: $name in $Runtime"
+        }
+    }
+    $runtimeFiles = @(Get-ChildItem -LiteralPath $stage -File -Recurse | ForEach-Object {
+        [pscustomobject]@{ Path = $_.FullName.Substring($stage.Length + 1).Replace('\', '/');
+            Sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
+    })
+
+    Copy-BuildInputSnapshot -Repo $repo -Destination $source -Inputs $buildInputs
+    $menuSource = Join-Path $source 'CPP\7zip\UI\Explorer'
+    $setupSource = Join-Path $source 'Windows11Menu\Setup'
+    Push-Location $menuSource
+    try {
+        & nmake /nologo PLATFORM=x64
+        if ($LASTEXITCODE) { throw 'Explorer extension build failed' }
+    } finally { Pop-Location }
     Copy-Item -LiteralPath (Join-Path $menuSource 'x64\7-zip.dll') -Destination $stage
 
-    [xml]$manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'AppxManifest.xml') -Raw
+    [xml]$manifest = Get-Content -LiteralPath (Join-Path $source 'Windows11Menu\AppxManifest.xml') -Raw
     $manifest.Package.Identity.Publisher = $Publisher
     if ($Version) { $manifest.Package.Identity.Version = $Version.ToString(4) }
     $resolvedVersion = [version]$manifest.Package.Identity.Version
+    $upstream = [version]$upstreamVersion
+    if ($resolvedVersion.Major -ne $upstream.Major -or $resolvedVersion.Minor -ne $upstream.Minor) {
+        throw "Package version $resolvedVersion must match the upstream major and minor version $upstreamVersion."
+    }
     $packageName = $manifest.Package.Identity.Name
-    . (Join-Path $PSScriptRoot 'FileAssociations.ps1')
+    . (Join-Path $source 'Windows11Menu\FileAssociations.ps1')
     Add-ArchiveFileTypes -Manifest $manifest -Runtime $stage
     $manifest.Save((Join-Path $stage 'AppxManifest.xml'))
 
     Add-Type -AssemblyName System.Drawing
-    $setupStage = Join-Path ([IO.Path]::GetTempPath()) ("SevenZip-setup-" + [guid]::NewGuid())
-    [void][IO.Directory]::CreateDirectory($setupStage)
     $icoPath = Join-Path $setupStage '7z.ico'
-    $fmIcoSource = Join-Path $PSScriptRoot '..\CPP\7zip\UI\FileManager\FM.ico'
+    $fmIcoSource = Join-Path $source 'CPP\7zip\UI\FileManager\FM.ico'
     if (Test-Path -LiteralPath $fmIcoSource) {
         Copy-Item -LiteralPath $fmIcoSource -Destination $icoPath -Force
         $icon = [Drawing.Icon]::new($fmIcoSource, 48, 48)
@@ -197,8 +225,17 @@ try {
     }
     $bitmap = $icon.ToBitmap()
     try {
-        foreach ($size in 44,150) {
-            $logoName = if ($size -eq 44) { 'SmallLogo.png' } else { 'Logo.png' }
+        # 任务栏按目标尺寸查找图标，浅色和深色主题都提供无底板版本。
+        foreach ($size in 44,150,16,20,24,30,32,36,40,48,60,64,72,80,96,256) {
+            $logoNames = switch ($size) {
+                44 { 'SmallLogo.png' }
+                150 { 'Logo.png' }
+                default {
+                    "SmallLogo.targetsize-$size.png"
+                    "SmallLogo.targetsize-${size}_altform-unplated.png"
+                    "SmallLogo.targetsize-${size}_altform-lightunplated.png"
+                }
+            }
             $logo = [Drawing.Bitmap]::new($size, $size, [Drawing.Imaging.PixelFormat]::Format32bppArgb)
             $graphics = [Drawing.Graphics]::FromImage($logo)
             try {
@@ -207,7 +244,9 @@ try {
                 $graphics.PixelOffsetMode = [Drawing.Drawing2D.PixelOffsetMode]::HighQuality
                 $graphics.Clear([Drawing.Color]::Transparent)
                 $graphics.DrawImage($bitmap, 0, 0, $size, $size)
-                $logo.Save((Join-Path $stage $logoName), [Drawing.Imaging.ImageFormat]::Png)
+                foreach ($logoName in $logoNames) {
+                    $logo.Save((Join-Path $stage $logoName), [Drawing.Imaging.ImageFormat]::Png)
+                }
             } finally {
                 $graphics.Dispose()
                 $logo.Dispose()
@@ -218,6 +257,14 @@ try {
         $icon.Dispose()
     }
 
+    $priConfig = Join-Path $setupStage 'priconfig.xml'
+    & makepri createconfig /cf $priConfig /dq en-US /pv 10.0.0
+    if ($LASTEXITCODE) { throw 'MSIX resource configuration failed' }
+    $pri = Join-Path $setupStage 'resources.pri'
+    & makepri new /pr $stage /cf $priConfig /of $pri
+    if ($LASTEXITCODE) { throw 'MSIX resource indexing failed' }
+    Copy-Item -LiteralPath $pri -Destination $stage
+
     $package = Join-Path $out '7-Zip-Menu-x64.msix'
     $certOut = Join-Path $out '7-Zip-Menu.cer'
     & makeappx pack /d $stage /p $package /o
@@ -227,7 +274,7 @@ try {
     Export-Certificate -Cert $cert -FilePath $certOut -Force | Out-Null
     Write-Output "Signed $package ($($cert.Thumbprint), valid until $($cert.NotAfter))"
 
-    if (!$SkipSetup -and (Test-Path -LiteralPath (Join-Path $setupSource 'Setup.cpp'))) {
+    if (!$SkipSetup) {
         Copy-Item -LiteralPath $package -Destination (Join-Path $setupStage '7-Zip-Menu-x64.msix')
         Copy-Item -LiteralPath $certOut -Destination (Join-Path $setupStage '7-Zip-Menu.cer')
         Copy-Item -LiteralPath (Join-Path $setupSource 'Setup.manifest') -Destination (Join-Path $setupStage 'Setup.manifest')
@@ -235,6 +282,8 @@ try {
         Copy-Item -LiteralPath (Join-Path $setupSource 'Setup.h') -Destination (Join-Path $setupStage 'Setup.h')
 
         $verStr = $resolvedVersion.ToString(4)
+        $cppPublisher = $Publisher.Replace('\', '\\').Replace('"', '\"')
+        $cppPackageName = $packageName.Replace('\', '\\').Replace('"', '\"')
         $verHeader = @"
 #pragma once
 #define APP_VER_MAJOR $($resolvedVersion.Major)
@@ -243,8 +292,10 @@ try {
 #define APP_VER_REV   $($resolvedVersion.Revision)
 #define APP_VER_STR_A "$verStr"
 #define APP_VER_STR   L"$verStr"
-#define APP_PUBLISHER L"$Publisher"
-#define APP_PACKAGE_NAME L"$packageName"
+#define APP_UPSTREAM_VERSION_A "$upstreamVersion"
+#define APP_UPSTREAM_VERSION L"$upstreamVersion"
+#define APP_PUBLISHER L"$cppPublisher"
+#define APP_PACKAGE_NAME L"$cppPackageName"
 "@
         Set-Content -LiteralPath (Join-Path $setupStage 'SetupVersion.h') -Value $verHeader -Encoding utf8
 
@@ -266,14 +317,41 @@ try {
         if ($LASTEXITCODE) { throw 'Setup executable compilation failed' }
 
         Invoke-CodeSign -FilePath $setupExe -Thumbprint $cert.Thumbprint -PfxFile $PfxPath -PfxSecret $PfxPassword
+        $null = Assert-ReleaseBundle -Directory $out -RequireTimestamp ([bool]$RequireTimestamp)
         Write-Output "Built and signed $setupExe ($verStr)"
-    }
-} finally {
-    foreach ($tmpDir in $stage, $setupStage) {
-        if ($tmpDir -and (Test-Path -LiteralPath $tmpDir) -and
-            (Split-Path $tmpDir -Parent) -eq [IO.Path]::GetTempPath().TrimEnd('\') -and
-            (Split-Path $tmpDir -Leaf) -match '^SevenZip-(menu|setup)-[0-9a-f-]{36}$') {
-            Remove-Item -LiteralPath $tmpDir -Recurse -Force
+
+        $msi = Join-Path $out '7-Zip-Menu-x64.msi'
+        # MSI uses three fields. Encode both internal revision fields in the last one.
+        if ($resolvedVersion.Build -gt 255 -or $resolvedVersion.Revision -gt 255) {
+            throw 'The build and revision fields must each fit in one byte for MSI packaging.'
         }
+        $msiRevision = $resolvedVersion.Build * 256 + $resolvedVersion.Revision
+        $msiVersion = "$($resolvedVersion.Major).$($resolvedVersion.Minor).$msiRevision"
+        $msiSource = Join-Path $source 'Windows11Menu/Setup/MenuInstaller.wxs'
+        & $wix build -arch x64 -pdbtype none -d "SetupExe=$setupExe" -d "UpstreamVersion=$upstreamVersion" `
+            -d "InstallerVersion=$msiVersion" -out $msi $msiSource
+        if ($LASTEXITCODE) { throw 'MSI packaging failed' }
+        Write-Output "Built $msi ($upstreamVersion)"
+    }
+
+    # 发布时会核对源码 ZIP 和包内运行库是否仍与本次构建一致。
+    $outputs = @(Get-ChildItem -LiteralPath $out -File | ForEach-Object {
+        [pscustomobject]@{ Name = $_.Name; Sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
+    })
+    $sourceIdentity['Version'] = $resolvedVersion.ToString(4)
+    $sourceIdentity['Inputs'] = $buildInputs
+    $sourceIdentity['Runtime'] = $runtimeFiles
+    $sourceIdentity['Outputs'] = $outputs
+    $sourceIdentity | ConvertTo-Json -Depth 5 |
+        Set-Content -LiteralPath (Join-Path $out 'BuildInfo.json') -Encoding utf8
+    $staleFiles = @(if ($SkipSetup) { '7-Zip-Menu-x64-Setup.exe'; '7-Zip-Menu-x64.msi' })
+    $null = Publish-ArtifactSet -Output $out -Destination $dist -Key 'dist' -Replace -Remove $staleFiles
+} finally {
+    $resolved = [IO.Path]::GetFullPath($work)
+    if ((Test-Path -LiteralPath $resolved) -and
+        (Split-Path $resolved -Parent) -eq [IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd('\') -and
+        (Split-Path $resolved -Leaf) -match '^SevenZip-build-[0-9a-f-]{36}$') {
+        try { Remove-Item -LiteralPath $resolved -Recurse -Force }
+        catch { Write-Warning "Could not clean up build staging: $($_.Exception.Message)" }
     }
 }

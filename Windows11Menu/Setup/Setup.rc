@@ -34,7 +34,7 @@ BEGIN
             VALUE "InternalName", "7-Zip-Menu-Setup"
             VALUE "OriginalFilename", "7-Zip-Menu-x64-Setup.exe"
             VALUE "ProductName", "7-Zip Windows 11 Menu"
-            VALUE "ProductVersion", APP_VER_STR_A
+            VALUE "ProductVersion", APP_UPSTREAM_VERSION_A
         END
     END
     BLOCK "VarFileInfo"

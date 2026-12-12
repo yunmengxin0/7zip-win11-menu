@@ -28,6 +28,7 @@
 #include "../FileManager/PropertyName.h"
 
 #include "ContextMenu.h"
+#include "MenuHostPolicy.h"
 #include "ContextMenuFlags.h"
 #include "MyMessages.h"
 
@@ -169,8 +170,7 @@ CZipContextMenu::CZipContextMenu():
    _bitmap(NULL),
    _writeZone((UInt32)(Int32)-1),
    IsSeparator(false),
-   IsRoot(true),
-   CurrentSubCommand(0)
+   IsRoot(true)
 {
   ODS("== CZipContextMenu()");
   InterlockedIncrement(&g_DllRefCount);
@@ -1678,25 +1678,21 @@ void CZipExplorerCommand::LoadItems(IShellItemArray *psiItemArray)
   if (LoadPaths(psiItemArray, paths) != S_OK)
   {
     SubCommands.Clear();
-    CurrentSubCommand = 0;
     _fileNames.Clear();
     return;
   }
   if (paths.IsEmpty())
   {
     SubCommands.Clear();
-    CurrentSubCommand = 0;
     _fileNames.Clear();
     return;
   }
   if (!SubCommands.IsEmpty() && AreStringVectorsEqual(paths, _fileNames))
   {
-    CurrentSubCommand = 0;
     return;
   }
 
   SubCommands.Clear();
-  CurrentSubCommand = 0;
   _isMenuForFM = false;
   _attribs.Clear();
   _fileNames = paths;
@@ -1839,12 +1835,13 @@ Z7_COMWF_B CZipExplorerCommand::GetState(IShellItemArray *psiItemArray, BOOL fOk
   ODS("- GetState()")
   if (!pCmdState)
     return E_POINTER;
-  // The classic Explorer command adapter supplies an IOleWindow site.
-  // Its modern flyout supplies only IServiceProvider. Keep the native
-  // IContextMenu entry in the classic host and suppress its modern copy.
+  // IOleWindow is an observed Explorer host distinction, not an API guarantee.
+  // Keep explicit recovery modes for hosts/Windows builds with different sites.
+  const DWORD hostMode = IsRoot ? SevenZipMenu::ReadHostMode() : SevenZipMenu::ShowModern;
   CMyComPtr<IOleWindow> classicHost;
-  if (IsRoot && _site
-      && SUCCEEDED(_site->QueryInterface(IID_PPV_ARGS(&classicHost))))
+  if (hostMode == SevenZipMenu::ClassicOnly ||
+      (hostMode == SevenZipMenu::Auto && _site
+      && SUCCEEDED(_site->QueryInterface(IID_PPV_ARGS(&classicHost)))))
   {
     *pCmdState = ECS_HIDDEN;
     return S_OK;
@@ -1922,87 +1919,95 @@ Z7_COMWF_B CZipExplorerCommand::GetFlags(EXPCMDFLAGS *pFlags)
 }
 
 
+class CZipCommandEnumerator Z7_final:
+  public IEnumExplorerCommand,
+  public CMyUnknownImp
+{
+  Z7_COM_UNKNOWN_IMP_SPEC_MT2(IEnumExplorerCommand,
+      Z7_COM_QI_ENTRY(IEnumExplorerCommand))
+
+  CObjectVector< CMyComPtr<IExplorerCommand> > _commands;
+  unsigned _position;
+
+  CZipCommandEnumerator(const CObjectVector< CMyComPtr<IExplorerCommand> > &commands,
+      unsigned position): _position(position)
+  {
+    _commands = commands;
+    InterlockedIncrement(&g_DllRefCount);
+  }
+
+  ~CZipCommandEnumerator()
+  {
+    _commands.Clear();
+    InterlockedDecrement(&g_DllRefCount);
+  }
+
+  STDMETHOD (Next)(ULONG count, IExplorerCommand **commands, ULONG *fetched) Z7_override
+  {
+    if (fetched)
+      *fetched = 0;
+    if (!commands || (!fetched && count != 1))
+      return E_POINTER;
+    const ULONG available = _commands.Size() - _position;
+    const ULONG size = count < available ? count : available;
+    for (ULONG i = 0; i < size; i++)
+    {
+      commands[i] = _commands[_position++];
+      commands[i]->AddRef();
+    }
+    for (ULONG i = size; i < count; i++)
+      commands[i] = NULL;
+    if (fetched)
+      *fetched = size;
+    return size == count ? S_OK : S_FALSE;
+  }
+
+  STDMETHOD (Skip)(ULONG count) Z7_override
+  {
+    const ULONG available = _commands.Size() - _position;
+    const ULONG size = count < available ? count : available;
+    _position += (unsigned)size;
+    return size == count ? S_OK : S_FALSE;
+  }
+
+  STDMETHOD (Reset)() Z7_override
+  {
+    _position = 0;
+    return S_OK;
+  }
+
+  STDMETHOD (Clone)(IEnumExplorerCommand **enumerator) Z7_override
+  {
+    return Create(_commands, _position, enumerator);
+  }
+
+public:
+  static HRESULT Create(const CObjectVector< CMyComPtr<IExplorerCommand> > &commands,
+      unsigned position, IEnumExplorerCommand **enumerator)
+  {
+    if (!enumerator)
+      return E_POINTER;
+    *enumerator = NULL;
+    COM_TRY_BEGIN
+    CZipCommandEnumerator *object = new CZipCommandEnumerator(commands, position);
+    object->AddRef();
+    *enumerator = object;
+    return S_OK;
+    COM_TRY_END
+  }
+};
+
+
 Z7_COMWF_B CZipExplorerCommand::EnumSubCommands(IEnumExplorerCommand **ppEnum)
 {
   ODS("- EnumSubCommands()")
-  // COM_TRY_BEGIN
   if (!ppEnum)
     return E_POINTER;
   *ppEnum = NULL;
 
-  if (!_commandMap_Cur.IsEmpty() && _commandMap_Cur[0].IsSubMenu())
-  {
-  }
-  else
-  {
-    if (!IsRoot)
-      return E_NOTIMPL;
-    if (SubCommands.IsEmpty())
-    {
-      return E_NOTIMPL;
-    }
-  }
+  const bool isSubMenu = !_commandMap_Cur.IsEmpty() && _commandMap_Cur[0].IsSubMenu();
+  if (!isSubMenu && (!IsRoot || SubCommands.IsEmpty()))
+    return E_NOTIMPL;
 
-  CurrentSubCommand = 0;
-  return QueryInterface(IID_IEnumExplorerCommand, (void **)ppEnum);
-
-  // return S_OK;
-  // COM_TRY_END
-}
-
-
-Z7_COMWF_B CZipContextMenu::Next(ULONG celt, IExplorerCommand **pUICommand, ULONG *pceltFetched)
-{
-  ODS("CZipContextMenu::Next()")
-  ODS_(Print_Number(celt, "celt"))
-  ODS_(Print_Number(CurrentSubCommand, "CurrentSubCommand"))
-  ODS_(Print_Number(SubCommands.Size(), "SubCommands.Size()"))
-  
-  COM_TRY_BEGIN
-  ULONG fetched = 0;
-
-  ULONG i;
-  for (i = 0; i < celt; i++)
-  {
-    pUICommand[i] = NULL;
-  }
-  
-  for (i = 0; i < celt && CurrentSubCommand < SubCommands.Size(); i++)
-  {
-    pUICommand[i] = SubCommands[CurrentSubCommand++];
-    pUICommand[i]->AddRef();
-    fetched++;
-  }
-  
-  if (pceltFetched)
-    *pceltFetched = fetched;
-
-  ODS(fetched == celt ? " === OK === " : "=== ERROR ===")
-
-  // we return S_FALSE for (fetched == 0)
-  return (fetched == celt) ? S_OK : S_FALSE;
-  COM_TRY_END
-}
-
-
-Z7_COMWF_B CZipContextMenu::Skip(ULONG /* celt */)
-{
-  ODS("CZipContextMenu::Skip()")
-  return E_NOTIMPL;
-}
-
-
-Z7_COMWF_B CZipContextMenu::Reset(void)
-{
-  ODS("CZipContextMenu::Reset()")
-  CurrentSubCommand = 0;
-  return S_OK;
-}
-
-
-Z7_COMWF_B CZipContextMenu::Clone(IEnumExplorerCommand **ppenum)
-{
-  ODS("CZipContextMenu::Clone()")
-  *ppenum = NULL;
-  return E_NOTIMPL;
+  return CZipCommandEnumerator::Create(SubCommands, 0, ppEnum);
 }

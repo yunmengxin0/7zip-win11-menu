@@ -29,7 +29,6 @@ class CZipContextMenu Z7_final:
   public IContextMenu,
   public IShellExtInit,
   public IExplorerCommand,
-  public IEnumExplorerCommand,
   public IObjectWithSite,
   public CMyUnknownImp
 {
@@ -37,7 +36,6 @@ class CZipContextMenu Z7_final:
       Z7_COM_QI_ENTRY(IContextMenu)
       Z7_COM_QI_ENTRY(IShellExtInit)
       Z7_COM_QI_ENTRY(IExplorerCommand)
-      Z7_COM_QI_ENTRY(IEnumExplorerCommand)
       Z7_COM_QI_ENTRY(IObjectWithSite))
   STDMETHOD(SetSite)(IUnknown *site) Z7_override;
   STDMETHOD(GetSite)(REFIID iid, void **site) Z7_override;
@@ -65,12 +63,6 @@ class CZipContextMenu Z7_final:
   STDMETHOD (Invoke)     (IShellItemArray *psiItemArray, IBindCtx *pbc) Z7_override;
   STDMETHOD (GetFlags)   (EXPCMDFLAGS *pFlags) Z7_override;
   STDMETHOD (EnumSubCommands) (IEnumExplorerCommand **ppEnum) Z7_override;
-
-  // IEnumExplorerCommand
-  STDMETHOD (Next) (ULONG celt, IExplorerCommand **pUICommand, ULONG *pceltFetched) Z7_override;
-  STDMETHOD (Skip) (ULONG celt) Z7_override;
-  STDMETHOD (Reset) (void) Z7_override;
-  STDMETHOD (Clone) (IEnumExplorerCommand **ppenum) Z7_override;
 
 public:
 
@@ -159,7 +151,6 @@ private:
   bool IsSeparator;
   bool IsRoot;
   CObjectVector< CMyComPtr<IExplorerCommand> > SubCommands;
-  unsigned CurrentSubCommand;
 
   void Set_UserString_in_LastCommand(const UString &s)
   {

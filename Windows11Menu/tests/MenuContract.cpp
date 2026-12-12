@@ -6,6 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <stdexcept>
+#include "../../CPP/7zip/UI/Explorer/MenuHostPolicy.h"
 
 using Microsoft::WRL::ClassicCom;
 using Microsoft::WRL::ComPtr;
@@ -14,13 +16,52 @@ using Microsoft::WRL::RuntimeClassFlags;
 
 static void Require(bool condition, const char *message)
 {
-  if (!condition) { std::fprintf(stderr, "FAIL: %s\n", message); std::exit(1); }
+  if (!condition) throw std::runtime_error(message);
 }
 
 static void Check(HRESULT result)
 {
-  if (FAILED(result)) { std::fprintf(stderr, "FAIL: HRESULT %08lx\n", result); std::exit(1); }
+  if (FAILED(result)) {
+    char text[64];
+    std::snprintf(text, sizeof(text), "HRESULT %08lx", result);
+    throw std::runtime_error(text);
+  }
 }
+
+// Redirect this test process only. Never change the user's 7-Zip preferences.
+class IsolatedSettings {
+  HKEY root_ = nullptr;
+  std::wstring path_;
+  bool redirected_ = false;
+public:
+  void Open() {
+    GUID id;
+    Check(CoCreateGuid(&id));
+    wchar_t name[40];
+    StringFromGUID2(id, name, ARRAYSIZE(name));
+    path_ = std::wstring(L"Software\\SevenZipMenuContract-") + name;
+    Check(HRESULT_FROM_WIN32(RegCreateKeyExW(HKEY_CURRENT_USER, path_.c_str(), 0, nullptr,
+        0, KEY_ALL_ACCESS, nullptr, &root_, nullptr)));
+    Check(HRESULT_FROM_WIN32(RegOverridePredefKey(HKEY_CURRENT_USER, root_)));
+    redirected_ = true;
+    HKEY options;
+    Check(HRESULT_FROM_WIN32(RegCreateKeyExW(root_, L"Software\\7-Zip\\Options", 0, nullptr,
+        0, KEY_SET_VALUE, nullptr, &options, nullptr)));
+    const DWORD on = 1, flags = 0xFFFFFFFF;
+    LONG result = RegSetValueExW(options, L"CascadedMenu", 0, REG_DWORD, (const BYTE*)&on, sizeof(on));
+    if (result == ERROR_SUCCESS) result = RegSetValueExW(options, L"MenuIcons", 0, REG_DWORD, (const BYTE*)&on, sizeof(on));
+    if (result == ERROR_SUCCESS) result = RegSetValueExW(options, L"ContextMenu", 0, REG_DWORD, (const BYTE*)&flags, sizeof(flags));
+    RegCloseKey(options);
+    Check(HRESULT_FROM_WIN32(result));
+  }
+  ~IsolatedSettings() {
+    if (redirected_) RegOverridePredefKey(HKEY_CURRENT_USER, nullptr);
+    if (root_) {
+      RegCloseKey(root_);
+      RegDeleteTreeW(HKEY_CURRENT_USER, path_.c_str());
+    }
+  }
+};
 
 static std::wstring Title(HMENU menu, int index)
 {
@@ -59,6 +100,30 @@ static int CheckModern(IExplorerCommand *command)
   return count;
 }
 
+static void CheckIndependentEnumerators(IExplorerCommand *command)
+{
+  ComPtr<IEnumExplorerCommand> a, b, clone;
+  ComPtr<IExplorerCommand> first, actual, second;
+  Check(command->EnumSubCommands(&a));
+  Require(a->Next(1, &first, nullptr) == S_OK && first, "Missing first modern command");
+  Check(command->EnumSubCommands(&b));
+  Require(a->Next(1, &second, nullptr) == S_OK && second && second.Get() != first.Get(),
+      "A second enumerator reset the first enumerator");
+  Require(b->Next(1, &actual, nullptr) == S_OK && actual.Get() == first.Get(),
+      "New enumerator did not start at the first command");
+  actual.Reset();
+  Check(b->Clone(&clone));
+  Check(b->Reset());
+  Require(clone->Next(1, &actual, nullptr) == S_OK && actual.Get() == second.Get(),
+      "Clone did not keep its own cursor");
+  actual.Reset();
+  Require(b->Skip(1) == S_OK && b->Next(1, &actual, nullptr) == S_OK && actual.Get() == second.Get(),
+      "Reset or Skip moved to the wrong command");
+  actual.Reset();
+  Require(b->Skip(ULONG_MAX) == S_FALSE && b->Next(1, &actual, nullptr) == S_FALSE,
+      "Skipping past the end did not exhaust the enumerator");
+}
+
 static ComPtr<IShellItemArray> MakeSelection(const wchar_t *path)
 {
   PIDLIST_ABSOLUTE pidl = nullptr;
@@ -85,7 +150,7 @@ static void VerifyClassicMenu(IContextMenu *classic, IDataObject *data, bool che
     mii.cbSize = sizeof(mii);
     mii.fMask = MIIM_BITMAP | MIIM_CHECKMARKS;
     Require(GetMenuItemInfoW(root, 0, TRUE, &mii) != FALSE, "GetMenuItemInfoW failed");
-    if (mii.hbmpItem)
+    Require(mii.hbmpItem != nullptr, "Menu icons are enabled but hbmpItem is missing");
     {
       DIBSECTION ds = {};
       Require(GetObjectW(mii.hbmpItem, sizeof(ds), &ds) == sizeof(ds), "hbmpItem must be a DIBSECTION");
@@ -122,7 +187,7 @@ static void VerifyClassicMenu(IContextMenu *classic, IDataObject *data, bool che
   DestroyMenu(root);
 }
 
-int wmain(int argc, wchar_t **argv)
+static int RunTests(int argc, wchar_t **argv)
 {
   const wchar_t *targetPath = nullptr;
   const wchar_t *inprocDllPath = nullptr;
@@ -152,14 +217,24 @@ int wmain(int argc, wchar_t **argv)
   Check(CLSIDFromString(L"{B0BA487E-4110-4BEA-AF78-F77BCBDA2CF2}", &classicId));
   Check(CLSIDFromString(L"{41DF78C1-DBAB-470D-AD23-D80B9903EFAC}", &modernId));
 
+  IsolatedSettings settings;
+  HMODULE dll = nullptr;
+  using DllGetClassObjectFn = HRESULT(WINAPI *)(REFCLSID, REFIID, void **);
+  DllGetClassObjectFn getClass = nullptr;
+  if (inprocDllPath) {
+    settings.Open();
+    dll = LoadLibraryW(inprocDllPath);
+    Require(dll != nullptr, "LoadLibraryW failed on --dll");
+    getClass = reinterpret_cast<DllGetClassObjectFn>(GetProcAddress(dll, "DllGetClassObject"));
+    Require(getClass != nullptr, "DllGetClassObject not found");
+    std::printf("Testing explicit DLL for BOTH classic and modern menus (isolated settings)\n");
+  } else {
+    std::printf("Testing registered package; existing menu settings must enable cascading/CRC and Auto host mode\n");
+  }
+
   // 1. Classic IContextMenu contract
   if (inprocDllPath)
   {
-    HMODULE dll = LoadLibraryW(inprocDllPath);
-    Require(dll != nullptr, "LoadLibraryW failed on --dll");
-    using DllGetClassObjectFn = HRESULT(WINAPI *)(REFCLSID, REFIID, void **);
-    auto getClass = reinterpret_cast<DllGetClassObjectFn>(GetProcAddress(dll, "DllGetClassObject"));
-    Require(getClass != nullptr, "DllGetClassObject not found");
     ComPtr<IClassFactory> cf;
     Check(getClass(classicId, IID_PPV_ARGS(&cf)));
     ComPtr<IContextMenu> classic;
@@ -176,9 +251,15 @@ int wmain(int argc, wchar_t **argv)
     VerifyClassicMenu(classic.Get(), data.Get(), false);
   }
 
-  // 2. Modern IExplorerCommand contract (always live COM surrogate)
+  // 2. Modern tests must exercise the same DLL/generation as the classic tests.
   ComPtr<IExplorerCommand> modern;
-  Check(CoCreateInstance(modernId, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&modern)));
+  if (getClass) {
+    ComPtr<IClassFactory> cf;
+    Check(getClass(modernId, IID_PPV_ARGS(&cf)));
+    Check(cf->CreateInstance(nullptr, IID_PPV_ARGS(&modern)));
+  } else {
+    Check(CoCreateInstance(modernId, nullptr, CLSCTX_LOCAL_SERVER, IID_PPV_ARGS(&modern)));
+  }
 
   auto virtSelection = MakeSelection(L"::{20D04FE0-3AEA-1069-A2D8-08002B30309D}");
   EXPCMDSTATE state = ECS_ENABLED;
@@ -194,6 +275,7 @@ int wmain(int argc, wchar_t **argv)
   Require(title && wcscmp(title, L"7-Zip") == 0, "Modern root title changed");
   CoTaskMemFree(title);
 
+  CheckIndependentEnumerators(modern.Get());
   const int firstCount = CheckModern(modern.Get());
   const int secondCount = CheckModern(modern.Get());
   Require(firstCount > 0 && firstCount == secondCount, "Modern EnumSubCommands must be repeatable");
@@ -205,10 +287,31 @@ int wmain(int argc, wchar_t **argv)
   state = ECS_ENABLED;
   Check(modern->GetState(selection.Get(), TRUE, &state));
   Require(state == ECS_HIDDEN, "Classic host IOleWindow site must suppress modern root");
+  if (inprocDllPath) {
+    Check(HRESULT_FROM_WIN32(SevenZipMenu::WriteHostMode(SevenZipMenu::ShowModern)));
+    Check(modern->GetState(selection.Get(), TRUE, &state));
+    Require(state == ECS_ENABLED, "Recovery mode must show modern root even when the host exposes IOleWindow");
+    Check(HRESULT_FROM_WIN32(SevenZipMenu::WriteHostMode(SevenZipMenu::ClassicOnly)));
+    Check(modernOws->SetSite(nullptr));
+    Check(modern->GetState(selection.Get(), TRUE, &state));
+    Require(state == ECS_HIDDEN, "Classic-only mode must suppress modern root without a site");
+    ComPtr<IClassFactory> cf;
+    Check(getClass(classicId, IID_PPV_ARGS(&cf)));
+    ComPtr<IContextMenu> native;
+    Check(cf->CreateInstance(nullptr, IID_PPV_ARGS(&native)));
+    VerifyClassicMenu(native.Get(), data.Get(), true);
+    Check(HRESULT_FROM_WIN32(SevenZipMenu::WriteHostMode(SevenZipMenu::Auto)));
+  }
   Check(modernOws->SetSite(nullptr));
   Require(FAILED(modernOws->GetSite(IID_IUnknown, nullptr)), "GetSite(nullptr) must fail");
 
   std::printf("PASS: classic 7-Zip/CRC SHA hierarchy + modern double-enum (%d/%d), virtual/classic-host hidden\n",
       firstCount, secondCount);
   return 0;
+}
+
+int wmain(int argc, wchar_t **argv)
+{
+  try { return RunTests(argc, argv); }
+  catch (const std::exception& error) { std::fprintf(stderr, "FAIL: %s\n", error.what()); return 1; }
 }

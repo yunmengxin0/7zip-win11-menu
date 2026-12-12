@@ -9,7 +9,6 @@
 #include <wincrypt.h>
 #include <wintrust.h>
 #include <softpub.h>
-#include <tlhelp32.h>
 #include <roapi.h>
 #include <wrl/client.h>
 #include <wrl/event.h>
@@ -21,6 +20,7 @@
 #include <windows.storage.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cwctype>
 #include <memory>
@@ -29,9 +29,13 @@
 
 #include "Setup.h"
 #include "SetupVersion.h"
+#include "../../CPP/7zip/UI/Explorer/MenuHostPolicy.h"
 
 #ifndef APP_VER_STR
 #define APP_VER_STR L"26.6.6.0"
+#endif
+#ifndef APP_UPSTREAM_VERSION
+#define APP_UPSTREAM_VERSION APP_VER_STR
 #endif
 #ifndef APP_PUBLISHER
 #define APP_PUBLISHER L"CN=7-Zip Local Menu"
@@ -82,6 +86,61 @@ struct DeployResult
     HRESULT hr = E_FAIL;
     std::wstring errorText;
 };
+
+bool QueryInstalledPackages(std::vector<InstalledMsixInfo>& packages, std::wstring& err);
+bool IsCertificateUnusedForAllUsers(std::wstring& err);
+void ShowErrorDialog(const std::wstring& instruction, const std::wstring& content);
+
+bool ParsePackageVersion(const std::wstring& text, std::array<unsigned, 4>& version)
+{
+    size_t pos = 0;
+    for (size_t i = 0; i < version.size(); ++i)
+    {
+        if (pos == text.size() || text[pos] < L'0' || text[pos] > L'9') return false;
+        unsigned value = 0;
+        while (pos < text.size() && text[pos] >= L'0' && text[pos] <= L'9')
+        {
+            value = value * 10 + (text[pos++] - L'0');
+            if (value > 65535) return false;
+        }
+        version[i] = value;
+        if (i != 3 && (pos == text.size() || text[pos++] != L'.')) return false;
+    }
+    return pos == text.size();
+}
+
+bool CheckInstallVersions(const std::vector<InstalledMsixInfo>& installed,
+    const std::wstring& target, bool allowDowngrade, std::wstring& err)
+{
+    std::array<unsigned, 4> wanted{};
+    if (!ParsePackageVersion(target, wanted))
+    {
+        err = L"安装包版本格式无效。";
+        return false;
+    }
+    for (const auto& package : installed)
+    {
+        std::array<unsigned, 4> current{};
+        if (!ParsePackageVersion(package.version, current))
+        {
+            err = L"无法确认已安装版本，已停止安装。";
+            return false;
+        }
+        if (current > wanted && !allowDowngrade)
+        {
+            err = L"当前已安装较新版本 " + package.version + L"，目标版本为 " + target +
+                L"。如确实需要降级，请在图形向导中确认，或显式使用 --allow-downgrade。";
+            return false;
+        }
+    }
+    return true;
+}
+
+Deployment::DeploymentOptions InstallOptions(bool allowDowngrade)
+{
+    return allowDowngrade ? Deployment::DeploymentOptions_ForceUpdateFromAnyVersion
+        : Deployment::DeploymentOptions_None;
+}
 
 std::wstring FormatHexHr(HRESULT hr)
 {
@@ -263,6 +322,13 @@ public:
 private:
     static void DeleteRecursive(const std::wstring& dir)
     {
+        const DWORD attributes = GetFileAttributesW(dir.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) return;
+        if (attributes & FILE_ATTRIBUTE_REPARSE_POINT)
+        {
+            RemoveDirectoryW(dir.c_str());
+            return;
+        }
         WIN32_FIND_DATAW fd = {};
         HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
         if (h != INVALID_HANDLE_VALUE)
@@ -580,6 +646,16 @@ int RunUntrustCertElevated(const std::wstring& thumbprintHex)
         CertFreeCertificateContext(found);
         CertCloseStore(store, 0);
         return 22;
+    }
+
+    // This store is shared by every Windows user. Retain trust if any package
+    // from this publisher remains, or if the all-user check cannot complete.
+    std::wstring checkError;
+    if (!IsCertificateUnusedForAllUsers(checkError))
+    {
+        CertFreeCertificateContext(found);
+        CertCloseStore(store, 0);
+        return 24;
     }
 
     // CertDeleteCertificateFromStore always frees the context.
@@ -1026,69 +1102,86 @@ DeployResult WaitDeploymentOperation(DeployOp* op)
     return res;
 }
 
-std::vector<InstalledMsixInfo> QueryInstalledPackagesMta()
+bool QueryPackagesMta(bool allUsers, std::vector<InstalledMsixInfo>& list, std::wstring& err)
 {
-    std::vector<InstalledMsixInfo> list;
+    list.clear();
+    auto fail = [&](HRESULT hr) {
+        list.clear();
+        err = L"无法查询 Windows 应用安装状态 (" + FormatHexHr(hr) + L")，未继续操作。";
+        return false;
+    };
     ComPtr<IInspectable> insp;
     HStringReference pmClass(RuntimeClass_Windows_Management_Deployment_PackageManager);
-    if (FAILED(RoActivateInstance(pmClass.Get(), &insp))) return list;
+    HRESULT hr = RoActivateInstance(pmClass.Get(), &insp);
+    if (FAILED(hr)) return fail(hr);
 
     ComPtr<Deployment::IPackageManager> pm;
-    if (FAILED(insp.As(&pm))) return list;
+    if (FAILED(hr = insp.As(&pm))) return fail(hr);
 
     HStringReference pkgName(APP_PACKAGE_NAME);
     HStringReference pubName(APP_PUBLISHER);
     ComPtr<Foundation::Collections::IIterable<AppModel::Package*>> iterable;
-    if (FAILED(pm->FindPackagesByUserSecurityIdNamePublisher(nullptr, pkgName.Get(), pubName.Get(), &iterable)) || !iterable)
-        return list;
+    hr = allUsers ? pm->FindPackages(&iterable)
+        : pm->FindPackagesByUserSecurityIdNamePublisher(nullptr, pkgName.Get(), pubName.Get(), &iterable);
+    if (FAILED(hr) || !iterable) return fail(FAILED(hr) ? hr : E_UNEXPECTED);
 
     ComPtr<Foundation::Collections::IIterator<AppModel::Package*>> it;
-    if (FAILED(iterable->First(&it)) || !it) return list;
+    hr = iterable->First(&it);
+    if (FAILED(hr) || !it) return fail(FAILED(hr) ? hr : E_UNEXPECTED);
 
     boolean hasCurrent = FALSE;
-    while (SUCCEEDED(it->get_HasCurrent(&hasCurrent)) && hasCurrent)
+    if (FAILED(hr = it->get_HasCurrent(&hasCurrent))) return fail(hr);
+    while (hasCurrent)
     {
         ComPtr<AppModel::IPackage> pkg;
-        if (SUCCEEDED(it->get_Current(&pkg)) && pkg)
+        if (FAILED(hr = it->get_Current(&pkg)) || !pkg) return fail(FAILED(hr) ? hr : E_UNEXPECTED);
+        ComPtr<AppModel::IPackageId> id;
+        if (FAILED(hr = pkg->get_Id(&id)) || !id) return fail(FAILED(hr) ? hr : E_UNEXPECTED);
+        HString publisher;
+        if (FAILED(hr = id->get_Publisher(publisher.GetAddressOf()))) return fail(hr);
+        if (!publisher.IsValid()) return fail(E_UNEXPECTED);
+        if (EqualsIgnoreCase(publisher.GetRawBuffer(nullptr), APP_PUBLISHER))
         {
-            ComPtr<AppModel::IPackageId> id;
-            if (SUCCEEDED(pkg->get_Id(&id)) && id)
+            InstalledMsixInfo info;
+            HString full;
+            if (FAILED(hr = id->get_FullName(full.GetAddressOf())) || !full.IsValid())
+                return fail(FAILED(hr) ? hr : E_UNEXPECTED);
+            info.fullName = full.GetRawBuffer(nullptr);
+            AppModel::PackageVersion v = {};
+            if (FAILED(hr = id->get_Version(&v))) return fail(hr);
+            info.version = std::to_wstring(v.Major) + L"." + std::to_wstring(v.Minor) +
+                L"." + std::to_wstring(v.Build) + L"." + std::to_wstring(v.Revision);
+            ComPtr<Storage::IStorageFolder> folder;
+            ComPtr<Storage::IStorageItem> item;
+            if (SUCCEEDED(pkg->get_InstalledLocation(&folder)) && folder && SUCCEEDED(folder.As(&item)))
             {
-                InstalledMsixInfo info;
-                HString full;
-                if (SUCCEEDED(id->get_FullName(full.GetAddressOf())) && full.IsValid())
-                    info.fullName = full.GetRawBuffer(nullptr);
-                AppModel::PackageVersion v = {};
-                if (SUCCEEDED(id->get_Version(&v)))
-                {
-                    info.version = std::to_wstring(v.Major) + L"." + std::to_wstring(v.Minor) +
-                                   L"." + std::to_wstring(v.Build) + L"." + std::to_wstring(v.Revision);
-                }
-                ComPtr<Storage::IStorageFolder> folder;
-                ComPtr<Storage::IStorageItem> item;
-                if (SUCCEEDED(pkg->get_InstalledLocation(&folder)) && folder && SUCCEEDED(folder.As(&item)))
-                {
-                    HString loc;
-                    if (SUCCEEDED(item->get_Path(loc.GetAddressOf())) && loc.IsValid())
-                        info.installLocation = loc.GetRawBuffer(nullptr);
-                }
-                if (!info.fullName.empty())
-                    list.push_back(std::move(info));
+                HString loc;
+                if (SUCCEEDED(item->get_Path(loc.GetAddressOf())) && loc.IsValid())
+                    info.installLocation = loc.GetRawBuffer(nullptr);
             }
+            list.push_back(std::move(info));
         }
-        if (FAILED(it->MoveNext(&hasCurrent)) || !hasCurrent) break;
+        if (FAILED(hr = it->MoveNext(&hasCurrent))) return fail(hr);
     }
-    return list;
+    return true;
 }
 
-std::vector<InstalledMsixInfo> QueryInstalledPackages()
+bool QueryInstalledPackages(std::vector<InstalledMsixInfo>& packages, std::wstring& err)
 {
-    std::vector<InstalledMsixInfo> result;
-    RunOnMtaThread([&]() { result = QueryInstalledPackagesMta(); });
-    return result;
+    bool ok = false;
+    RunOnMtaThread([&]() { ok = QueryPackagesMta(false, packages, err); });
+    return ok;
 }
 
-DeployResult InstallMsixPackage(const std::wstring& msixPath)
+bool IsCertificateUnusedForAllUsers(std::wstring& err)
+{
+    bool ok = false;
+    std::vector<InstalledMsixInfo> packages;
+    RunOnMtaThread([&]() { ok = QueryPackagesMta(true, packages, err); });
+    return ok && packages.empty();
+}
+
+DeployResult InstallMsixPackage(const std::wstring& msixPath, bool allowDowngrade)
 {
     DeployResult result;
     RunOnMtaThread([&]() {
@@ -1143,10 +1236,7 @@ DeployResult InstallMsixPackage(const std::wstring& msixPath)
         }
 
         ComPtr<DeployOp> op;
-        auto options = static_cast<Deployment::DeploymentOptions>(
-            Deployment::DeploymentOptions_ForceTargetApplicationShutdown |
-            Deployment::DeploymentOptions_ForceUpdateFromAnyVersion);
-        hr = pm->AddPackageAsync(uri.Get(), nullptr, options, &op);
+        hr = pm->AddPackageAsync(uri.Get(), nullptr, InstallOptions(allowDowngrade), &op);
         if (FAILED(hr))
         {
             result.hr = hr;
@@ -1154,6 +1244,8 @@ DeployResult InstallMsixPackage(const std::wstring& msixPath)
             return;
         }
         result = WaitDeploymentOperation(op.Get());
+        if (!result.ok && result.hr == HRESULT_FROM_WIN32(ERROR_PACKAGES_IN_USE))
+            result.errorText = L"7-Zip 或菜单扩展正在使用中。请等待压缩、解压任务完成，再手动关闭相关窗口后重试；安装器不会强行结束这些进程。\n\n" + result.errorText;
     });
     return result;
 }
@@ -1165,7 +1257,13 @@ DeployResult UninstallMsixPackages()
     result.hr = S_OK;
 
     RunOnMtaThread([&]() {
-        auto pkgs = QueryInstalledPackagesMta();
+        std::vector<InstalledMsixInfo> pkgs;
+        if (!QueryPackagesMta(false, pkgs, result.errorText))
+        {
+            result.ok = false;
+            result.hr = E_FAIL;
+            return;
+        }
         if (pkgs.empty()) return;
 
         ComPtr<IInspectable> insp;
@@ -1208,76 +1306,15 @@ DeployResult UninstallMsixPackages()
     return result;
 }
 
-void RestartExplorerShell()
-{
-    // Prefer graceful shell shutdown so taskbar/Explorer state is saved cleanly.
-    std::vector<HANDLE> explorerProcs;
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap != INVALID_HANDLE_VALUE)
-    {
-        PROCESSENTRY32W pe = {};
-        pe.dwSize = sizeof(pe);
-        if (Process32FirstW(snap, &pe))
-        {
-            do
-            {
-                if (EqualsIgnoreCase(pe.szExeFile, L"explorer.exe"))
-                {
-                    HANDLE proc = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pe.th32ProcessID);
-                    if (proc) explorerProcs.push_back(proc);
-                }
-            } while (Process32NextW(snap, &pe));
-        }
-        CloseHandle(snap);
-    }
-
-    HWND tray = FindWindowW(L"Shell_TrayWnd", nullptr);
-    if (tray)
-        PostMessageW(tray, 0x05B4, 0, 0); // WM_USER + 436: graceful Explorer exit
-
-    if (!explorerProcs.empty())
-    {
-        DWORD count = static_cast<DWORD>(std::min<size_t>(explorerProcs.size(), MAXIMUM_WAIT_OBJECTS));
-        DWORD waitRes = WaitForMultipleObjects(count, explorerProcs.data(), TRUE, 2500);
-        if (waitRes == WAIT_TIMEOUT)
-        {
-            for (HANDLE proc : explorerProcs)
-                TerminateProcess(proc, 1);
-            WaitForMultipleObjects(count, explorerProcs.data(), TRUE, 1500);
-        }
-        for (HANDLE proc : explorerProcs)
-            CloseHandle(proc);
-    }
-
-    Sleep(800);
-
-    // Ensure explorer is running even if AutoRestartShell is disabled.
-    bool running = false;
-    HANDLE snap2 = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap2 != INVALID_HANDLE_VALUE)
-    {
-        PROCESSENTRY32W pe = {};
-        pe.dwSize = sizeof(pe);
-        if (Process32FirstW(snap2, &pe))
-        {
-            do
-            {
-                if (EqualsIgnoreCase(pe.szExeFile, L"explorer.exe"))
-                {
-                    running = true;
-                    break;
-                }
-            } while (Process32NextW(snap2, &pe));
-        }
-        CloseHandle(snap2);
-    }
-    if (!running)
-        ShellExecuteW(nullptr, nullptr, L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
-}
-
 void LaunchInstalledSevenZip()
 {
-    auto pkgs = QueryInstalledPackages();
+    std::vector<InstalledMsixInfo> pkgs;
+    std::wstring err;
+    if (!QueryInstalledPackages(pkgs, err))
+    {
+        ShowErrorDialog(L"无法打开 7-Zip", err);
+        return;
+    }
     if (!pkgs.empty() && !pkgs[0].installLocation.empty())
     {
         std::wstring fm = pkgs[0].installLocation + L"\\7zFM.exe";
@@ -1370,6 +1407,7 @@ private:
 
 struct ProgressTaskState
 {
+    HWND dialog = nullptr;
     std::wstring instruction;
     std::wstring statusText;
     bool (*workFn)(ProgressTaskState* state, void* userData, std::wstring& err) = nullptr;
@@ -1400,9 +1438,11 @@ HRESULT CALLBACK ProgressDialogCallback(HWND hwnd, UINT msg, WPARAM, LPARAM, LON
 
     if (msg == TDN_CREATED)
     {
+        state->dialog = hwnd;
         // Disable close button while deployment runs to avoid half-finished UI state.
         HMENU sysMenu = GetSystemMenu(hwnd, FALSE);
         if (sysMenu) EnableMenuItem(sysMenu, SC_CLOSE, MF_BYCOMMAND | MF_GRAYED);
+        SendMessageW(hwnd, TDM_ENABLE_BUTTON, IDOK, FALSE);
         SendMessageW(hwnd, TDM_SET_PROGRESS_BAR_MARQUEE, TRUE, 30);
 
         state->thread = CreateThread(
@@ -1426,6 +1466,11 @@ HRESULT CALLBACK ProgressDialogCallback(HWND hwnd, UINT msg, WPARAM, LPARAM, LON
             InterlockedExchange(&state->done, 1);
         }
     }
+    else if (msg == TDN_BUTTON_CLICKED)
+    {
+        // Guard keyboard activation and programmatic clicks as well as the UI.
+        return InterlockedCompareExchange(&state->done, 0, 0) ? S_OK : S_FALSE;
+    }
     else if (msg == TDN_TIMER)
     {
         std::wstring nextStatus;
@@ -1445,6 +1490,7 @@ HRESULT CALLBACK ProgressDialogCallback(HWND hwnd, UINT msg, WPARAM, LPARAM, LON
         if (InterlockedCompareExchange(&state->done, 0, 0) != 0 && !state->closing)
         {
             state->closing = true;
+            SendMessageW(hwnd, TDM_ENABLE_BUTTON, IDOK, TRUE);
             SendMessageW(hwnd, TDM_CLICK_BUTTON, IDOK, 0);
         }
     }
@@ -1469,7 +1515,9 @@ bool RunWithProgressDialog(
     cfg.cbSize = sizeof(cfg);
     cfg.hInstance = GetModuleHandleW(nullptr);
     cfg.dwFlags = TDF_SHOW_MARQUEE_PROGRESS_BAR | TDF_CALLBACK_TIMER | TDF_SIZE_TO_CONTENT;
-    cfg.dwCommonButtons = 0;
+    const TASKDIALOG_BUTTON busyButton = { IDOK, L"正在处理，请稍候…" };
+    cfg.cButtons = 1;
+    cfg.pButtons = &busyButton;
     cfg.pszWindowTitle = kAppTitle;
     cfg.pszMainIcon = MAKEINTRESOURCEW(IDI_APP_ICON);
     cfg.pszMainInstruction = state.instruction.c_str();
@@ -1477,18 +1525,23 @@ bool RunWithProgressDialog(
     cfg.pfCallback = ProgressDialogCallback;
     cfg.lpCallbackData = reinterpret_cast<LONG_PTR>(&state);
 
-    TaskDialogIndirect(&cfg, nullptr, nullptr, nullptr);
+    HRESULT dialogHr = TaskDialogIndirect(&cfg, nullptr, nullptr, nullptr);
     if (state.thread)
     {
         WaitForSingleObject(state.thread, INFINITE);
         CloseHandle(state.thread);
     }
     DeleteCriticalSection(&state.lock);
+    if (FAILED(dialogHr) && !state.thread)
+    {
+        err = L"无法显示安装进度窗口 (" + FormatHexHr(dialogHr) + L")。";
+        return false;
+    }
     err = state.err;
     return state.ok;
 }
 
-bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPath, const CertDetails& certDetails, std::wstring& err, ProgressTaskState* progress = nullptr)
+bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPath, const CertDetails& certDetails, std::wstring& err, bool allowDowngrade = false, ProgressTaskState* progress = nullptr)
 {
     std::wstring osDesc;
     if (!CheckWindows11OrLater(osDesc))
@@ -1497,8 +1550,20 @@ bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPat
         return false;
     }
 
-    if (!IsCertTrustedInTrustedPeople(certDetails.thumbprint))
+    std::vector<InstalledMsixInfo> installed;
+    if (!QueryInstalledPackages(installed, err) || !CheckInstallVersions(installed, APP_VER_STR, allowDowngrade, err))
+        return false;
+
+    // A publicly trusted signer does not need a machine-wide leaf certificate.
+    DWORD trustStatus = 0;
+    if (!VerifyMsixTrust(msixPath, trustStatus))
     {
+        if (trustStatus != static_cast<DWORD>(CERT_E_UNTRUSTEDROOT) &&
+            trustStatus != static_cast<DWORD>(CERT_E_CHAINING))
+        {
+            err = L"安装包签名验证失败 (" + FormatHexHr(static_cast<HRESULT>(trustStatus)) + L")，未导入证书。";
+            return false;
+        }
         SetProgressStatus(progress, L"正在请求管理员授权以信任安装包签名证书，请在 UAC 窗口中点击“是”...");
         DWORD helperExit = 1;
         if (IsProcessElevated())
@@ -1519,7 +1584,6 @@ bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPat
     }
 
     SetProgressStatus(progress, L"正在验证 Windows 签名信任状态...");
-    DWORD trustStatus = 0;
     if (!VerifyMsixTrust(msixPath, trustStatus))
     {
         err = L"Windows 无法验证 MSIX 签名（状态 " + FormatHexHr(static_cast<HRESULT>(trustStatus)) + L"）。";
@@ -1527,7 +1591,7 @@ bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPat
     }
 
     SetProgressStatus(progress, L"正在为当前用户部署 7-Zip Windows 11 右键菜单（MSIX），请稍候...");
-    DeployResult dep = InstallMsixPackage(msixPath);
+    DeployResult dep = InstallMsixPackage(msixPath, allowDowngrade);
     if (!dep.ok)
     {
         err = dep.errorText;
@@ -1564,6 +1628,12 @@ bool PerformUninstallCore(bool removeCert, const CertDetails& certDetails, std::
         }
         if (helperExit != 0)
         {
+            if (helperExit == 24)
+            {
+                err = L"应用已卸载。其他 Windows 用户或同一发布者的应用可能仍需要此证书，或无法完成全机检查，因此已保留签名证书。";
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+                return true;
+            }
             err = L"卸载程序成功，但移除签名证书失败（错误码 " + std::to_wstring(helperExit) + L"）。";
             return false;
         }
@@ -1571,6 +1641,37 @@ bool PerformUninstallCore(bool removeCert, const CertDetails& certDetails, std::
 
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return true;
+}
+
+int ShowMenuCompatibilityDialog()
+{
+    const TASKDIALOG_BUTTON buttons[] = {
+        { 5001, L"自动（推荐）\n同时提供一级菜单与原生传统菜单，自动抑制重复入口" },
+        { 5002, L"恢复一级菜单\n一级菜单消失时使用；传统菜单可能暂时出现重复入口" },
+        { 5003, L"仅使用原生传统菜单\n隐藏一级菜单；保留“显示更多选项 → 7-Zip”及其 CRC SHA" },
+    };
+    TASKDIALOGCONFIG cfg = {};
+    cfg.cbSize = sizeof(cfg);
+    cfg.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
+    cfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
+    cfg.pszWindowTitle = kAppTitle;
+    cfg.pszMainInstruction = L"菜单兼容设置";
+    cfg.pszContent = L"Windows 更新后若出现菜单缺失或重复，可在这里切换模式。只影响当前用户，随时可恢复自动模式。";
+    cfg.cButtons = ARRAYSIZE(buttons);
+    cfg.pButtons = buttons;
+    cfg.nDefaultButton = 5001 + static_cast<int>(SevenZipMenu::ReadHostMode());
+    int choice = IDCANCEL;
+    if (FAILED(TaskDialogIndirect(&cfg, &choice, nullptr, nullptr)) || choice < 5001 || choice > 5003)
+        return 0;
+    LONG result = SevenZipMenu::WriteHostMode(static_cast<DWORD>(choice - 5001));
+    if (result != ERROR_SUCCESS)
+    {
+        ShowErrorDialog(L"保存菜单设置失败", FormatWin32Error(result));
+        return 1;
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    ShowInfoDialog(L"菜单设置已保存", L"请关闭当前右键菜单后重新打开。需要时关闭原文件夹窗口，再打开一个新窗口。");
+    return 0;
 }
 
 int RunInteractiveGui()
@@ -1602,7 +1703,12 @@ int RunInteractiveGui()
         return 1;
     }
 
-    auto installed = QueryInstalledPackages();
+    std::vector<InstalledMsixInfo> installed;
+    if (!QueryInstalledPackages(installed, err))
+    {
+        ShowErrorDialog(L"无法确认安装状态", err);
+        return 1;
+    }
     bool isInstalled = !installed.empty();
     bool certTrusted = IsCertTrustedInTrustedPeople(certDetails.thumbprint);
     auto classics = DetectClassicSevenZip();
@@ -1610,16 +1716,16 @@ int RunInteractiveGui()
 
     std::wstring mainInstr = isInstalled
         ? (L"已安装 7-Zip Windows 11 右键菜单（当前版本 " + installed[0].version + L"）")
-        : (L"安装 7-Zip Windows 11 右键菜单（版本 " + std::wstring(APP_VER_STR) + L"）");
+        : (L"安装 7-Zip Windows 11 右键菜单（版本 " + std::wstring(APP_UPSTREAM_VERSION) + L"）");
 
     std::wstring content;
     content += L"• 安装版本：";
-    content += APP_VER_STR;
+    content += APP_UPSTREAM_VERSION;
     content += L"（包含完整 7-Zip 26.06、开始菜单入口、Win11 一级右键菜单与完整原生二级菜单）\n";
     content += L"• 签名证书：";
     content += certTrusted
         ? L"已受本机信任（本次安装/升级无需管理员 UAC 提示）\n"
-        : L"首次安装需在 UAC 提示中点“是”以信任本包签名证书（仅提权导证书，程序仍安装到当前登录用户）\n";
+        : L"安装时先验证 Windows 签名信任；需要导入证书时才请求管理员授权，程序安装到当前用户\n";
     content += L"• 证书指纹：" + certDetails.thumbprint;
 
     if (hasClassic)
@@ -1637,16 +1743,19 @@ int RunInteractiveGui()
 
     constexpr int kBtnInstall = 1001;
     constexpr int kBtnUninstall = 1002;
+    constexpr int kBtnCompatibility = 1003;
     std::vector<TASKDIALOG_BUTTON> buttons;
 
     std::wstring installLabel = isInstalled
-        ? (L"升级 / 修复安装到 " + std::wstring(APP_VER_STR) + L"\n保留现有 7-Zip 设置并更新右键菜单与开始菜单入口")
+        ? (L"升级 / 修复安装到 " + std::wstring(APP_UPSTREAM_VERSION) + L"\n保留现有 7-Zip 设置并更新右键菜单与开始菜单入口")
         : L"一键安装 7-Zip（推荐）\n自动信任证书并为当前用户完成安装，无需解压或命令行";
     buttons.push_back({ kBtnInstall, installLabel.c_str() });
 
     std::wstring uninstallLabel = L"卸载 7-Zip Windows 11 右键菜单\n从当前用户移除应用，并可选择一并清理本机签名证书";
     if (isInstalled || certTrusted)
         buttons.push_back({ kBtnUninstall, uninstallLabel.c_str() });
+    if (isInstalled)
+        buttons.push_back({ kBtnCompatibility, L"菜单兼容设置\nWindows 更新后菜单缺失或重复时，可切换恢复模式" });
 
     TASKDIALOGCONFIG cfg = {};
     cfg.cbSize = sizeof(cfg);
@@ -1664,15 +1773,41 @@ int RunInteractiveGui()
     int chosen = 0;
     if (FAILED(TaskDialogIndirect(&cfg, &chosen, nullptr, nullptr)) || chosen == IDCANCEL)
         return 0;
+    if (chosen == kBtnCompatibility) return ShowMenuCompatibilityDialog();
 
     if (chosen == kBtnInstall)
     {
+        bool allowDowngrade = false;
+        bool removeClassicAfterInstall = false;
+        if (!CheckInstallVersions(installed, APP_VER_STR, false, err))
+        {
+            // Invalid/unreadable versions cannot be overridden.
+            std::wstring validationError;
+            if (!CheckInstallVersions(installed, APP_VER_STR, true, validationError))
+            {
+                ShowErrorDialog(L"无法确认版本", validationError);
+                return 1;
+            }
+            TASKDIALOGCONFIG downgradeCfg = {};
+            downgradeCfg.cbSize = sizeof(downgradeCfg);
+            downgradeCfg.dwCommonButtons = TDCBF_YES_BUTTON | TDCBF_CANCEL_BUTTON;
+            downgradeCfg.pszWindowTitle = kAppTitle;
+            downgradeCfg.pszMainIcon = TD_WARNING_ICON;
+            downgradeCfg.pszMainInstruction = L"当前安装包版本更旧，是否确认降级？";
+            downgradeCfg.pszContent = err.c_str();
+            downgradeCfg.nDefaultButton = IDCANCEL;
+            int answer = IDCANCEL;
+            if (FAILED(TaskDialogIndirect(&downgradeCfg, &answer, nullptr, nullptr)) || answer != IDYES)
+                return 0;
+            allowDowngrade = true;
+            err.clear();
+        }
         if (hasClassic)
         {
             constexpr int kBtnUninstallClassic = 2001;
             constexpr int kBtnKeepClassic = 2002;
             const TASKDIALOG_BUTTON conflictBtns[] = {
-                { kBtnUninstallClassic, L"先卸载旧版 7-Zip，再安装新版（推荐）\n调用原版卸载程序清理旧入口，避免出现两个 7-Zip" },
+                { kBtnUninstallClassic, L"安装新版成功后卸载旧版（推荐）\n新版安装失败时保留旧版；成功后调用原版卸载程序清理重复入口" },
                 { kBtnKeepClassic,      L"保留旧版 7-Zip，继续并存安装\n不影响现有原版目录与默认关联" },
             };
 
@@ -1701,45 +1836,14 @@ int RunInteractiveGui()
             if (FAILED(TaskDialogIndirect(&cCfg, &conflictChoice, nullptr, nullptr)) || conflictChoice == IDCANCEL)
                 return 0;
 
-            if (conflictChoice == kBtnUninstallClassic)
-            {
-                for (const auto& c : classics)
-                {
-                    if (!LaunchClassicUninstaller(c, err))
-                    {
-                        ShowErrorDialog(L"未能卸载旧版 7-Zip", err);
-                        return 1;
-                    }
-                }
-                auto remaining = DetectClassicSevenZip();
-                if (!remaining.empty())
-                {
-                    constexpr int kBtnContinueAnyway = 2003;
-                    const TASKDIALOG_BUTTON remBtns[] = {
-                        { kBtnContinueAnyway, L"仍继续并存安装新版\n保留尚未卸载的旧版 7-Zip" },
-                    };
-                    TASKDIALOGCONFIG rCfg = {};
-                    rCfg.cbSize = sizeof(rCfg);
-                    rCfg.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
-                    rCfg.dwCommonButtons = TDCBF_CANCEL_BUTTON;
-                    rCfg.pszWindowTitle = kAppTitle;
-                    rCfg.pszMainIcon = TD_WARNING_ICON;
-                    rCfg.pszMainInstruction = L"检测到旧版 7-Zip 仍在系统中";
-                    rCfg.pszContent = L"你可能取消了旧版卸载，或旧版卸载尚未完成。是否仍要继续并存安装新版？";
-                    rCfg.pButtons = remBtns;
-                    rCfg.cButtons = ARRAYSIZE(remBtns);
-                    rCfg.nDefaultButton = IDCANCEL;
-                    int remChoice = 0;
-                    if (FAILED(TaskDialogIndirect(&rCfg, &remChoice, nullptr, nullptr)) || remChoice != kBtnContinueAnyway)
-                        return 0;
-                }
-            }
+            removeClassicAfterInstall = (conflictChoice == kBtnUninstallClassic);
         }
 
         struct InstallWorkCtx
         {
             CertDetails* certDetails;
-        } installCtx{ &certDetails };
+            bool allowDowngrade;
+        } installCtx{ &certDetails, allowDowngrade };
 
         bool installedOk = RunWithProgressDialog(
             isInstalled ? L"正在升级 7-Zip Windows 11 右键菜单..." : L"正在安装 7-Zip Windows 11 右键菜单...",
@@ -1750,7 +1854,7 @@ int RunInteractiveGui()
                 std::wstring msixPath, cerPath;
                 if (!ExtractAndVerifyPayloads(temp, msixPath, cerPath, *ctx->certDetails, outErr))
                     return false;
-                return PerformInstallCore(msixPath, cerPath, *ctx->certDetails, outErr, progress);
+                return PerformInstallCore(msixPath, cerPath, *ctx->certDetails, outErr, ctx->allowDowngrade, progress);
             },
             &installCtx,
             err);
@@ -1761,20 +1865,34 @@ int RunInteractiveGui()
             return 1;
         }
 
+        std::wstring cleanupWarning;
+        if (removeClassicAfterInstall)
+        {
+            for (const auto& c : classics)
+            {
+                std::wstring uninstallError;
+                if (!LaunchClassicUninstaller(c, uninstallError))
+                    cleanupWarning += uninstallError + L"\n";
+            }
+            if (!DetectClassicSevenZip().empty())
+                cleanupWarning += L"旧版尚未完全卸载。新版已可用，可在系统“已安装的应用”中继续卸载旧版以清除重复入口。";
+        }
+
         // Finish dialog with convenient actions
         constexpr int kBtnOpen7z = 3001;
-        constexpr int kBtnRestartExplorer = 3002;
+        constexpr int kBtnRefreshMenus = 3002;
         const TASKDIALOG_BUTTON doneBtns[] = {
             { kBtnOpen7z,          L"打开 7-Zip 文件管理器\n立即启动已安装的 7-Zip" },
-            { kBtnRestartExplorer, L"重启 Windows 资源管理器\n若当前已打开文件夹窗口未立即显示新菜单，点此刷新" },
+            { kBtnRefreshMenus, L"刷新菜单注册\n通知 Windows 更新菜单；如窗口仍缓存旧菜单，请关闭该窗口后重新打开" },
         };
 
         std::wstring doneText =
-            L"版本 " + std::wstring(APP_VER_STR) + L" 已安装到当前用户。\n\n"
+            L"版本 " + std::wstring(APP_UPSTREAM_VERSION) + L" 已安装到当前用户。\n\n"
             L"• 开始菜单：可直接搜索并打开「7-Zip」。\n"
             L"• 一级右键菜单：右键文件或文件夹即可看到「7-Zip」（不含 CRC SHA）。\n"
             L"• 二级传统菜单：「显示更多选项 → 7-Zip」保留完整原生菜单及 CRC SHA。\n"
             L"• 打开方式：已为 40 种压缩格式注册「打开方式 → 选择其他应用 → 7-Zip」，不覆盖你原有的默认程序。";
+        if (!cleanupWarning.empty()) doneText += L"\n\n" + cleanupWarning;
 
         TASKDIALOGCONFIG doneCfg = {};
         doneCfg.cbSize = sizeof(doneCfg);
@@ -1794,8 +1912,11 @@ int RunInteractiveGui()
         {
             if (doneChoice == kBtnOpen7z)
                 LaunchInstalledSevenZip();
-            else if (doneChoice == kBtnRestartExplorer)
-                RestartExplorerShell();
+            else if (doneChoice == kBtnRefreshMenus)
+            {
+                SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+                ShowInfoDialog(L"已通知 Windows 刷新菜单", L"若菜单仍未更新，请等待文件操作完成后关闭原文件夹窗口，再重新打开。无需强制结束资源管理器。");
+            }
         }
         return 0;
     }
@@ -1805,8 +1926,8 @@ int RunInteractiveGui()
         constexpr int kBtnUninstAndCert = 4001;
         constexpr int kBtnUninstOnly = 4002;
         const TASKDIALOG_BUTTON uBtns[] = {
-            { kBtnUninstAndCert, L"卸载程序并移除签名证书（完全清理，推荐）\n同时从本机“受信任人”删除本包证书（需要一次 UAC 确认）" },
-            { kBtnUninstOnly,    L"仅卸载程序（保留证书）\n不需要管理员权限，以后重新安装时可免 UAC" },
+            { kBtnUninstOnly,    L"卸载当前用户的程序（推荐）\n保留共享签名证书，不影响其他 Windows 用户" },
+            { kBtnUninstAndCert, L"卸载程序并检查是否可清理签名证书\n需要管理员授权；如其他用户或应用仍使用此发布者证书，将保留证书" },
         };
 
         TASKDIALOGCONFIG uCfg = {};
@@ -1819,7 +1940,7 @@ int RunInteractiveGui()
         uCfg.pszContent = L"卸载会移除当前用户的 7-Zip MSIX 包、开始菜单入口及右键菜单扩展。";
         uCfg.pButtons = uBtns;
         uCfg.cButtons = ARRAYSIZE(uBtns);
-        uCfg.nDefaultButton = kBtnUninstAndCert;
+        uCfg.nDefaultButton = kBtnUninstOnly;
 
         int uChoice = 0;
         if (FAILED(TaskDialogIndirect(&uCfg, &uChoice, nullptr, nullptr)) || uChoice == IDCANCEL)
@@ -1850,7 +1971,7 @@ int RunInteractiveGui()
 
         ShowInfoDialog(
             L"卸载完成",
-            removeCert
+            !err.empty() ? err : removeCert
                 ? L"已移除 7-Zip Windows 11 右键菜单及本机签名证书。"
                 : L"已移除 7-Zip Windows 11 右键菜单（已按选择保留签名证书）。");
         return 0;
@@ -1867,6 +1988,7 @@ int RunCliMode(int argc, wchar_t** argv)
     bool modeInstall = false;
     bool modeUninstall = false;
     bool removeCert = false;
+    bool allowDowngrade = false;
     bool quiet = false;
 
     for (int i = 1; i < argc; ++i)
@@ -1876,6 +1998,7 @@ int RunCliMode(int argc, wchar_t** argv)
         else if (EqualsIgnoreCase(arg, L"--install")) modeInstall = true;
         else if (EqualsIgnoreCase(arg, L"--uninstall")) modeUninstall = true;
         else if (EqualsIgnoreCase(arg, L"--remove-cert")) removeCert = true;
+        else if (EqualsIgnoreCase(arg, L"--allow-downgrade")) allowDowngrade = true;
         else if (EqualsIgnoreCase(arg, L"--quiet") || EqualsIgnoreCase(arg, L"/S")) quiet = true;
         else if (EqualsIgnoreCase(arg, L"--help") || EqualsIgnoreCase(arg, L"-h") || EqualsIgnoreCase(arg, L"/?"))
         {
@@ -1883,10 +2006,22 @@ int RunCliMode(int argc, wchar_t** argv)
             WriteCliLine(L"Usage:");
             WriteCliLine(L"  Setup.exe                             启动图形化安装/卸载向导");
             WriteCliLine(L"  Setup.exe --status                    查看当前安装、证书及旧版检测状态");
-            WriteCliLine(L"  Setup.exe --install [--quiet]         命令行安装/升级（未信任证书时自动弹 UAC）");
+            WriteCliLine(L"  Setup.exe --install [--allow-downgrade] [--quiet]  安装/升级，不强制关闭正在运行的任务");
             WriteCliLine(L"  Setup.exe --uninstall [--remove-cert] [--quiet]  命令行卸载");
             return 0;
         }
+        else
+        {
+            WriteCliLine(L"ERROR: Unknown argument: " + arg);
+            return 1;
+        }
+    }
+
+    if ((static_cast<int>(modeStatus) + modeInstall + modeUninstall) != 1 ||
+        (allowDowngrade && !modeInstall) || (removeCert && !modeUninstall))
+    {
+        WriteCliLine(L"ERROR: Choose exactly one of --status, --install, --uninstall; see --help.");
+        return 1;
     }
 
     const BYTE* certData = nullptr;
@@ -1904,7 +2039,12 @@ int RunCliMode(int argc, wchar_t** argv)
     {
         std::wstring osDesc;
         bool win11 = CheckWindows11OrLater(osDesc);
-        auto installed = QueryInstalledPackages();
+        std::vector<InstalledMsixInfo> installed;
+        if (!QueryInstalledPackages(installed, err))
+        {
+            WriteCliLine(L"ERROR: " + err);
+            return 1;
+        }
         auto classics = DetectClassicSevenZip();
         bool trusted = IsCertTrustedInTrustedPeople(certDetails.thumbprint);
         WriteCliLine(L"SetupVersion=" APP_VER_STR);
@@ -1947,7 +2087,7 @@ int RunCliMode(int argc, wchar_t** argv)
             if (!quiet) ShowErrorDialog(L"校验安装包失败", err);
             return 1;
         }
-        if (!PerformInstallCore(msixPath, cerPath, certDetails, err))
+        if (!PerformInstallCore(msixPath, cerPath, certDetails, err, allowDowngrade))
         {
             WriteCliLine(L"ERROR: " + err);
             if (!quiet) ShowErrorDialog(L"安装失败", err);
@@ -1972,6 +2112,7 @@ int RunCliMode(int argc, wchar_t** argv)
             return 1;
         }
         WriteCliLine(L"OK: Uninstalled");
+        if (!err.empty()) WriteCliLine(L"WARN: " + err);
         return 0;
     }
 
