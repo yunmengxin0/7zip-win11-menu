@@ -38,9 +38,11 @@ try {
     Invoke-WithArtifactStore $dist 'dist' {
         $package = [IO.Compression.ZipFile]::OpenRead((Join-Path $dist '7-Zip-Menu-x64.msix'))
         try {
-            $entry = $package.GetEntry('7-zip.dll')
-            if (!$entry) { throw 'Built MSIX is missing the Explorer DLL.' }
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dll)
+            foreach ($name in '7-zip.dll','7zG.exe','7z.dll','7z.exe') {
+                $entry = $package.GetEntry($name)
+                if (!$entry) { throw "MSIX 缺少 $name" }
+                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $temp $name))
+            }
         } finally { $package.Dispose() }
     }
     foreach ($target in $plain, $fixtureDir, $zip) {
@@ -51,6 +53,8 @@ try {
             if ($LASTEXITCODE) { throw "Registered menu contract failed for $target" }
         }
     }
+    & (Join-Path $PSScriptRoot 'ExtractionContract.ps1') -Runtime $temp -MenuTest $menuTest
+    if (!$?) { throw '解压回归测试失败。' }
     & (Join-Path $PSScriptRoot 'ReleaseContract.ps1') -OldSetup $OldSetup
     if (!$?) { throw 'Release contract failed.' }
 } finally {

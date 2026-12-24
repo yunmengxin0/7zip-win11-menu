@@ -19,6 +19,7 @@
 #include "../../PropID.h"
 
 #include "../Common/ArchiveName.h"
+#include "../Common/CompoundTar.h"
 #include "../Common/CompressCall.h"
 #include "../Common/ExtractingFilePath.h"
 #include "../Common/ZipRegistry.h"
@@ -543,6 +544,10 @@ static bool IsItArcExt(const UString &ext)
 UString GetSubFolderNameForExtract(const UString &arcName);
 UString GetSubFolderNameForExtract(const UString &arcName)
 {
+  UString tarName;
+  if (GetCompoundTarName(arcName, tarName))
+    return Get_Correct_FsFile_Name(tarName);
+
   int dotPos = arcName.ReverseFind_Dot();
   if (dotPos < 0)
     return Get_Correct_FsFile_Name(arcName) + L'~';

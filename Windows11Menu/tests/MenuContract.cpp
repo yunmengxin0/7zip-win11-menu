@@ -77,13 +77,15 @@ public:
   STDMETHODIMP ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
 };
 
-static int CheckModern(IExplorerCommand *command)
+static int CheckModern(IExplorerCommand *command, const std::wstring &folder = {},
+    IShellItemArray *extractTo = nullptr)
 {
   ComPtr<IEnumExplorerCommand> items;
   Check(command->EnumSubCommands(&items));
   ULONG fetched = 0;
   ComPtr<IExplorerCommand> child;
   int count = 0;
+  bool foundFolder = false;
   while (items->Next(1, &child, &fetched) == S_OK)
   {
     count++;
@@ -91,12 +93,19 @@ static int CheckModern(IExplorerCommand *command)
     Check(child->GetTitle(nullptr, &title));
     Require(!title || (!wcsstr(title, L"CRC") && !wcsstr(title, L"SHA")),
         "Modern menu unexpectedly contains checksum commands");
+    if (!folder.empty() && title && wcsstr(title, folder.c_str()))
+    {
+      Require(!foundFolder, "现代菜单出现重复的解压目标");
+      foundFolder = true;
+      if (extractTo) Check(child->Invoke(extractTo, nullptr));
+    }
     CoTaskMemFree(title);
     EXPCMDFLAGS flags;
     Check(child->GetFlags(&flags));
     if (flags & ECF_HASSUBCOMMANDS) CheckModern(child.Get());
     child.Reset();
   }
+  Require(folder.empty() || foundFolder, "现代菜单的解压目录不正确");
   return count;
 }
 
@@ -134,7 +143,8 @@ static ComPtr<IShellItemArray> MakeSelection(const wchar_t *path)
   return selection;
 }
 
-static void VerifyClassicMenu(IContextMenu *classic, IDataObject *data, bool checkDIB)
+static void VerifyClassicMenu(IContextMenu *classic, IDataObject *data, bool checkDIB,
+    const std::wstring &folder = {}, const char *invoke = nullptr)
 {
   ComPtr<IShellExtInit> init;
   Check(classic->QueryInterface(IID_PPV_ARGS(&init)));
@@ -175,15 +185,32 @@ static void VerifyClassicMenu(IContextMenu *classic, IDataObject *data, bool che
   HMENU zip = GetSubMenu(root, 0);
   Require(zip && GetMenuItemCount(zip) > 1, "Native archive commands are missing");
   bool foundHash = false;
+  bool foundFolder = false;
   for (int i = 0; i < GetMenuItemCount(zip); ++i)
   {
+    if (!folder.empty() && Title(zip, i).find(folder) != std::wstring::npos)
+    {
+      char verb[128] = {};
+      Check(classic->GetCommandString(GetMenuItemID(zip, i) - 1, GCS_VERBA, nullptr, verb, sizeof(verb)));
+      Require(!foundFolder && strcmp(verb, "SevenZipExtractTo") == 0, "传统菜单的解压命令不正确");
+      foundFolder = true;
+    }
     if (Title(zip, i) != L"CRC SHA") continue;
     HMENU hashes = GetSubMenu(zip, i);
     Require(hashes != nullptr, "CRC SHA must be a submenu inside 7-Zip");
     for (int j = 0; j < GetMenuItemCount(hashes); ++j)
       if (Title(hashes, j) == L"SHA-256") foundHash = true;
   }
+  Require(folder.empty() || foundFolder, "传统菜单的解压目录不正确");
   Require(foundHash, "Nested native SHA-256 command missing");
+  if (invoke)
+  {
+    CMINVOKECOMMANDINFO info = {};
+    info.cbSize = sizeof(info);
+    info.lpVerb = invoke;
+    info.nShow = SW_SHOWNORMAL;
+    Check(classic->InvokeCommand(&info));
+  }
   DestroyMenu(root);
 }
 
@@ -191,18 +218,25 @@ static int RunTests(int argc, wchar_t **argv)
 {
   const wchar_t *targetPath = nullptr;
   const wchar_t *inprocDllPath = nullptr;
+  std::wstring folder, action;
   if (argc == 2)
   {
     targetPath = argv[1];
   }
-  else if (argc == 4 && wcscmp(argv[1], L"--dll") == 0)
+  else if (argc >= 4 && argc <= 6 && wcscmp(argv[1], L"--dll") == 0)
   {
     inprocDllPath = argv[2];
     targetPath = argv[3];
+    if (argc >= 5) folder = std::wstring(argv[4]) + L"\\";
+    if (argc == 6)
+    {
+      action = argv[5];
+      Require(action == L"classic" || action == L"here" || action == L"modern", "未知的菜单测试操作");
+    }
   }
   else
   {
-    std::fprintf(stderr, "Usage: MenuContract.exe [--dll <7-zip.dll>] <existing file or folder>\n");
+    std::fprintf(stderr, "用法: MenuContract.exe [--dll <7-zip.dll>] <目标> [目录名 [classic|here|modern]]\n");
     return 1;
   }
 
@@ -242,7 +276,8 @@ static int RunTests(int argc, wchar_t **argv)
     ComPtr<IObjectWithSite> ows;
     Check(classic.As(&ows));
     Require(ows->GetSite(IID_IUnknown, nullptr) == E_POINTER, "In-proc GetSite(nullptr) must return E_POINTER");
-    VerifyClassicMenu(classic.Get(), data.Get(), true);
+    VerifyClassicMenu(classic.Get(), data.Get(), true, folder,
+        action == L"classic" ? "SevenZipExtractTo" : action == L"here" ? "SevenZipExtractHere" : nullptr);
   }
   else
   {
@@ -276,7 +311,7 @@ static int RunTests(int argc, wchar_t **argv)
   CoTaskMemFree(title);
 
   CheckIndependentEnumerators(modern.Get());
-  const int firstCount = CheckModern(modern.Get());
+  const int firstCount = CheckModern(modern.Get(), folder, action == L"modern" ? selection.Get() : nullptr);
   const int secondCount = CheckModern(modern.Get());
   Require(firstCount > 0 && firstCount == secondCount, "Modern EnumSubCommands must be repeatable");
 

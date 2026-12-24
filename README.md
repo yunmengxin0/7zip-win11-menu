@@ -4,6 +4,14 @@
 
 ![Windows 11 文件右键菜单中的 7-Zip 入口](docs/Explorer-menu.png)
 
+## 26.6.6.7 更新 · 一次解开 `.tar.gz`
+
+右键单击 `project.tar.gz`，在 **7-Zip** 中选择 **解压到 `project\`**，就能直接得到里面的文件，无需再解压一次 `.tar`。Windows 11 一级菜单和传统菜单均支持此功能，“解压到当前位置”和“解压文件…”也会自动解开两层。
+
+- 支持 `.tar.gz`、`.tgz`、`.tar.xz`、`.txz`、`.tar.bz2`、`.tbz2`、`.tar.zst`、`.tzst` 和 `.tar.lzma`，可与普通压缩包一起批量解压。
+- 解压过程中不会写出中间 `.tar` 文件。开启同名目录去重时，程序会先检查目录结构，只有全部内容都在同名目录下才合并这一层。
+- 保留原有的覆盖提示、进度显示、暂停和取消操作。普通 `.gz`、“打开压缩包”和 `7z.exe` 命令行的行为保持不变。
+
 ## 核心特性
 
 - **单文件一键图形化安装/卸载器（`Setup.exe`）**：零运行时依赖的原生 Win32 安装程序（约 2.8 MB），双击即可安装、升级或卸载（含滚动进度提示、单实例锁与 Windows 11 系统版本前置校验）。
@@ -25,14 +33,16 @@
 
 ```text
 7z2606-src/
-├── Asm/ C/ CPP/ DOC/              # 7-Zip 26.06 上游源码与许可（菜单适配集中于 Explorer）
+├── Asm/ C/ CPP/ DOC/              # 7-Zip 26.06 源码与许可
+│   ├── CPP/7zip/UI/Common/        # CompoundTar.h 识别复合后缀，ExtractTar.cpp 流式解包
+│   ├── CPP/7zip/UI/GUI/           # 构建支持复合压缩包的 7zG.exe
 │   └── CPP/7zip/UI/Explorer/
 │       ├── ContextMenu.cpp        # Win11 一级菜单过滤/状态/去重 + 二级菜单高 DPI ARGB 图标
 │       ├── ContextMenu.h          # IObjectWithSite 支持
 │       └── DllExportsExplorer.cpp # 独立现代/传统 COM CLSID 导出
 ├── Windows11Menu/                 # Windows 11 MSIX 打包、签名、安装器与测试
 │   ├── AppxManifest.xml           # MSIX 清单（开始菜单、40 格式关联、现代/传统 COM）
-│   ├── Build.ps1                  # 编译 7-zip.dll + 打包 MSIX + 编译 Setup.exe + 时间戳签名
+│   ├── Build.ps1                  # 编译 7-zip.dll 和 7zG.exe、打包 MSIX、编译 Setup.exe 并签名
 │   ├── Release.ps1                # 生成 MSI、Setup.exe、源码 ZIP 及 SHA-256 校验
 │   ├── Manage-SigningCert.ps1     # 10 年期可导出证书创建、仓库外 PFX 备份与导入
 │   ├── PackageValidation.ps1      # 签名、内嵌 MSIX/CER 与版本一致性校验
@@ -49,7 +59,8 @@
 │       ├── Run-Tests.ps1          # 安装器、菜单和发布回归检查入口
 │       ├── SetupContract.cpp      # 降级保护、进程保护与真实进度窗口
 │       ├── ReleaseContract.ps1    # 错配、损坏、缺时间戳、过期构建输入
-│       └── MenuContract.cpp       # 同一 DLL 的两套菜单与隔离设置下的图标检查
+│       ├── MenuContract.cpp       # 同一 DLL 的两套菜单与隔离设置下的图标检查
+│       └── ExtractionContract.ps1 # 用包内程序验证复合压缩包解压、混合选择和异常处理
 ├── docs/                          # 最新验证记录与菜单截图（历史记录归档在 docs/history/）
 └── release/                       # 本地生成的发布产物（.gitignore 忽略）
 ```
@@ -92,7 +103,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File Windows11Menu\Build.ps1 -Req
 .\Windows11Menu\tests\Run-Tests.ps1 -OldSetup C:\releases\previous-Setup.exe
 ```
 
-脚本编译测试程序，验证安装器版本策略、进度窗口关闭保护、普通文件/目录/ZIP/中文空格路径的菜单、三个菜单兼容模式、32bpp 图标及发布拒绝路径。菜单测试从构建好的 MSIX 提取 `7-zip.dll`，传统和现代菜单用同一份 DLL；测试设置通过进程内注册表重定向隔离，不改变用户的 7-Zip 偏好。加 `-IncludeInstalled` 可额外检查本机注册包（要求用户启用了级联、CRC 和自动兼容模式）。
+脚本验证安装器版本策略、进度窗口关闭保护、三个菜单兼容模式、32bpp 图标及异常发布包的拒绝逻辑。测试从构建好的 MSIX 提取菜单 DLL 和解压程序，用 Windows 自带的 `tar.exe` 创建样本，覆盖九种复合后缀、中文及空格路径、目录去重、重名处理、混合批量解压和损坏包。
+
+传统和现代菜单使用同一份 DLL，测试进程通过注册表重定向隔离菜单设置。加 `-IncludeInstalled` 可额外检查本机注册包（要求用户启用了级联、CRC 和自动兼容模式）。
 
 ### 4. 生成可分发发布文件
 

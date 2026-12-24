@@ -16,6 +16,11 @@
 #include "Extract.h"
 #include "SetProperties.h"
 
+#ifdef Z7_COMPOUND_TAR
+#include "CompoundTar.h"
+#include "ExtractTar.h"
+#endif
+
 using namespace NWindows;
 using namespace NFile;
 using namespace NDir;
@@ -34,7 +39,7 @@ static void SetErrorMessage(const char *message,
 
 
 static HRESULT DecompressArchive(
-    CCodecs *codecs,
+    const COpenOptions &op,
     const CArchiveLink &arcLink,
     UInt64 packSize,
     const NWildcard::CCensorNode &wildcardCensor,
@@ -46,6 +51,7 @@ static HRESULT DecompressArchive(
     UString &errorMessage,
     UInt64 &stdInProcessed)
 {
+  CCodecs *codecs = op.codecs;
   const CArc &arc = arcLink.Arcs.Back();
   stdInProcessed = 0;
   IInArchive *archive = arc.Archive;
@@ -53,10 +59,25 @@ static HRESULT DecompressArchive(
   
   UStringVector removePathParts;
 
+  #ifdef Z7_COMPOUND_TAR
+  UString tarBase;
+  const char *outerType = GetCompoundTarName(arc.Path, tarBase);
+  const bool compoundTar = outerType && arcLink.Arcs.Size() == 1
+      && !options.StdInMode && !options.StdOutMode && !options.TestMode
+      && !options.ExcludeDirItems && !options.ExcludeFileItems
+      && op.types->IsEmpty() && op.excludedFormats->IsEmpty()
+      && arc.FormatIndex >= 0
+      && StringsAreEqualNoCase_Ascii(codecs->Formats[(unsigned)arc.FormatIndex].Name, outerType);
+  #endif
+
   FString outDir = options.OutputDir;
   if (options.OutDirMode != NExtractOutDirMode::k_Direct)
   {
     UString replaceName = arc.DefaultName;
+    #ifdef Z7_COMPOUND_TAR
+    if (compoundTar)
+      replaceName = tarBase;
+    #endif
     if (arcLink.Arcs.Size() > 1)
     {
       // Most "pe" archives have same name of archive subfile "[0]" or ".rsrc_1".
@@ -98,7 +119,11 @@ static HRESULT DecompressArchive(
 
   const bool allFilesAreAllowed = wildcardCensor.AreAllAllowed();
 
-  if (!options.StdInMode)
+  if (!options.StdInMode
+      #ifdef Z7_COMPOUND_TAR
+      && !compoundTar
+      #endif
+      )
   {
     UInt32 numItems;
     RINOK(archive->GetNumberOfItems(&numItems))
@@ -206,6 +231,16 @@ static HRESULT DecompressArchive(
     SetErrorMessage("Cannot create output directory", outDir, res, errorMessage);
     return res;
   }
+
+  #ifdef Z7_COMPOUND_TAR
+  if (compoundTar)
+  {
+    const HRESULT res = ExtractTar(codecs, arc, packSize, tarBase,
+        elimIsPossible ? elimPrefix : UString(), outDir,
+        options, wildcardCensor, callbackFAE, ecs);
+    return callback->ExtractResult(res);
+  }
+  #endif
 
   ecs->Init(
       options.NtOptions,
@@ -558,7 +593,7 @@ HRESULT Extract(
         #endif
 
     RINOK(DecompressArchive(
-        codecs,
+        op,
         arcLink,
         fi.Size + arcLink.VolumesSize,
         wildcardCensor,

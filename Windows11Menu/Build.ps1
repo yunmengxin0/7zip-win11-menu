@@ -175,7 +175,16 @@ try {
     [void][IO.Directory]::CreateDirectory($stage)
     [void][IO.Directory]::CreateDirectory($setupStage)
     [void][IO.Directory]::CreateDirectory($out)
+    Copy-BuildInputSnapshot -Repo $repo -Destination $source -Inputs $buildInputs
+    $guiSource = Join-Path $source 'CPP\7zip\UI\GUI'
+    Push-Location $guiSource
+    try {
+        & nmake /nologo PLATFORM=x64
+        if ($LASTEXITCODE) { throw '7zG.exe 编译失败' }
+    } finally { Pop-Location }
+    Copy-Item -LiteralPath (Join-Path $guiSource 'x64\7zG.exe') -Destination $stage
     foreach ($name in (@(Get-RuntimeRootFiles) + 'Lang')) {
+        if ($name -eq '7zG.exe') { continue }
         Copy-Item -LiteralPath (Join-Path $Runtime $name) -Destination $stage -Recurse
     }
     foreach ($name in '7z.dll','7z.exe','7zG.exe','7zFM.exe') {
@@ -189,7 +198,6 @@ try {
             Sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash }
     })
 
-    Copy-BuildInputSnapshot -Repo $repo -Destination $source -Inputs $buildInputs
     $menuSource = Join-Path $source 'CPP\7zip\UI\Explorer'
     $setupSource = Join-Path $source 'Windows11Menu\Setup'
     Push-Location $menuSource

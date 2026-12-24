@@ -1,6 +1,7 @@
 PROG = 7zG.exe
 CFLAGS = $(CFLAGS) \
   -DZ7_LANG \
+  -DZ7_COMPOUND_TAR \
   -DZ7_EXTERNAL_CODECS \
 
 !IFDEF UNDER_CE
@@ -75,6 +76,7 @@ WIN_CTRL_OBJS = \
   $O\MultiOutStream.obj \
   $O\ProgressUtils.obj \
   $O\PropId.obj \
+  $O\StreamBinder.obj \
   $O\StreamObjects.obj \
   $O\StreamUtils.obj \
   $O\UniqBlocks.obj \
@@ -87,6 +89,7 @@ UI_COMMON_OBJS = \
   $O\DefaultName.obj \
   $O\EnumDirItems.obj \
   $O\Extract.obj \
+  $O\ExtractTar.obj \
   $O\ExtractingFilePath.obj \
   $O\HashCalc.obj \
   $O\LoadCodecs.obj \
