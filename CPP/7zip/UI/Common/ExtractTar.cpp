@@ -2,10 +2,13 @@
 
 #include "StdAfx.h"
 
+#include "../../../../C/Alloc.h"
 #include "../../../Common/MyCom.h"
 #include "../../../Windows/Thread.h"
 #include "../../Common/StreamBinder.h"
 #include "ExtractTar.h"
+#include "CompoundTar.h"
+#include "TarOutput.h"
 
 namespace {
 
@@ -80,9 +83,22 @@ public:
 Z7_COM7F_IMF(CTarCallback::SetTotal(UInt64)) { return S_OK; }
 Z7_COM7F_IMF(CTarCallback::SetCompleted(const UInt64 *)) { return Progress->SetCompleted(NULL); }
 Z7_COM7F_IMF(CTarCallback::GetStream(UInt32 index, ISequentialOutStream **stream, Int32 mode))
-  { return Target->GetStream(index, stream, mode); }
+{
+  *stream = NULL;
+  if ((index & 63) == 0)
+  {
+    RINOK(Progress->SetCompleted(NULL))
+  }
+  return Target->GetStream(index, stream, mode);
+}
 Z7_COM7F_IMF(CTarCallback::PrepareOperation(Int32 mode)) { return Target->PrepareOperation(mode); }
-Z7_COM7F_IMF(CTarCallback::SetOperationResult(Int32 result)) { return Target->SetOperationResult(result); }
+Z7_COM7F_IMF(CTarCallback::SetOperationResult(Int32 result))
+{
+  RINOK(Target->SetOperationResult(result))
+  return result == NArchive::NExtract::NOperationResult::kOK ? S_OK : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
+}
+
+#include "TarScanStream.h"
 
 class CTarPipe
 {
@@ -92,6 +108,26 @@ class CTarPipe
   NWindows::CThread _thread;
 public:
   CArc Tar;
+  CMyComPtr2_Create<ISequentialInStream, CScanStream> Scan;
+
+  HRESULT OpenTar(const COpenOptions &op)
+  {
+    COpenOptions inner = op;
+    inner.seqStream = _reader;
+    return Tar.OpenStream(inner);
+  }
+
+  HRESULT Replay(const COpenOptions &op, UInt64 packSize)
+  {
+    if (Tar.Archive)
+    {
+      RINOK(Tar.Close())
+      Tar.Archive.Release();
+    }
+    Scan->Rewind(Scan->Source ? NULL : _decoder->Progress, packSize);
+    _reader = Scan.Interface();
+    return OpenTar(op);
+  }
 
   ~CTarPipe() { Stop(); }
 
@@ -103,6 +139,7 @@ public:
       Tar.Close();
       Tar.Archive.Release();
     }
+    Scan->Source.Release();
     _reader.Release();
     if (!_thread.IsCreated())
       return S_OK;
@@ -110,10 +147,16 @@ public:
     return res == 0 ? _decoder->Result : HRESULT_FROM_WIN32(res);
   }
 
-  void UseSinglePass() { InterlockedExchange(&_decoder->Shift, 0); }
+  void UseFullProgress() { InterlockedExchange(&_decoder->Shift, 0); }
+
+  void UseSinglePass()
+  {
+    Scan->Discard();
+    UseFullProgress();
+  }
 
   HRESULT Start(const COpenOptions &op, IInArchive *outer, CArchiveExtractCallback *ecs,
-      UInt64 offset, LONG shift)
+      UInt64 offset, LONG shift, bool cache = false)
   {
     RINOK(_binder.Create_ReInit())
     _binder.CreateStreams2(_reader, _decoder->Writer);
@@ -122,9 +165,14 @@ public:
     _decoder->Ratio = ecs;
     _decoder->Offset = offset;
     _decoder->Shift = shift;
-    COpenOptions inner = op;
-    inner.seqStream = _reader;
-    RINOK(Tar.OpenStream(inner))
+    if (cache)
+    {
+      Scan->Source = _reader;
+      _reader = Scan.Interface();
+    }
+    else
+      Scan->Discard();
+    RINOK(OpenTar(op))
     const WRes res = _thread.Create(Decode, _decoder.ClsPtr());
     return HRESULT_FROM_WIN32(res);
   }
@@ -164,33 +212,42 @@ public:
 enum ELayout { kEmpty, kDifferentRoot, kMixedRoots, kSingleRoot };
 
 // 只有整个压缩包都在同一目录下才能移除这层目录。首个条目不匹配时继续使用当前流。
-static HRESULT CheckPrefix(const CArc &tar, const UString &prefix, ELayout &layout)
+static HRESULT CheckPrefix(const CArc &tar, const UString &prefix, ELayout &layout, IProgress *progress)
 {
   CReadArcItem item;
+  bool foundRoot = false;
   for (UInt32 i = 0; ; ++i)
   {
+    if ((i & 63) == 0)
+    {
+      RINOK(progress->SetCompleted(NULL))
+    }
     const HRESULT res = tar.GetItem(i, item);
     // 顺序 TAR 用 E_INVALIDARG 表示已经没有下一项，具体的格式错误由 Finish 读取。
     if (res == E_INVALIDARG)
     {
-      layout = i ? kSingleRoot : kEmpty;
+      layout = foundRoot ? kSingleRoot : (i ? kMixedRoots : kEmpty);
       return S_OK;
     }
     RINOK(res)
-    const UString &path = item.Path;
-    if (!IsPath1PrefixedByPath2(path, prefix)
-        || (path.Len() == prefix.Len() ? !item.IsDir : !IsPathSepar(path[prefix.Len()])))
+    const UStringVector &parts = item.PathParts;
+    const unsigned start = SkipTarDots(parts);
+    if (start == parts.Size() && item.IsDir)
+      continue;
+    if (start == parts.Size() || CompareFileNames(parts[start], prefix) != 0 ||
+        (start + 1 == parts.Size() && !item.IsDir))
     {
       layout = i ? kMixedRoots : kDifferentRoot;
       return S_OK;
     }
+    foundRoot = true;
   }
 }
 
 }
 
 HRESULT ExtractTar(CCodecs *codecs, const CArc &outer, UInt64 packSize,
-    const UString &base, const UString &elimPrefix, const FString &outDir,
+    const UString &base, const UString &elimPrefix, const FString &destination,
     const CExtractOptions &options, const NWildcard::CCensorNode &censor,
     IFolderArchiveExtractCallback *progress, CArchiveExtractCallback *ecs)
 {
@@ -201,6 +258,9 @@ HRESULT ExtractTar(CCodecs *codecs, const CArc &outer, UInt64 packSize,
   if (op.openType.FormatIndex < 0)
     return E_NOTIMPL;
   op.stdInMode = true;
+  CTarOutput output(progress);
+  RINOK(output.Begin(destination, elimPrefix, options.PathMode, censor.AreAllAllowed()))
+  const FString &outDir = output.Path;
   CTarPipe pipe;
   pipe.Tar.Path = base + L".tar";
   pipe.Tar.MTime = outer.MTime;
@@ -210,19 +270,22 @@ HRESULT ExtractTar(CCodecs *codecs, const CArc &outer, UInt64 packSize,
   CArchiveExtractCallback_Closer closer(ecs);
   IArchiveExtractCallback *target = ecs;
   RINOK(target->SetTotal(packSize))
-  const bool checkPrefix = !elimPrefix.IsEmpty();
-  RINOK(pipe.Start(op, outer.Archive, ecs, 0, checkPrefix ? 1 : 0))
+  const bool checkPrefix = !output.Staged && !elimPrefix.IsEmpty();
+  // Avoid allocating a scan cache when the compressed file alone exceeds it.
+  const bool cache = checkPrefix && pipe.Scan->Enable(outer, packSize);
+  RINOK(pipe.Start(op, outer.Archive, ecs, 0, checkPrefix ? 1 : 0, cache))
   if (checkPrefix)
   {
     ELayout layout;
-    const HRESULT check = CheckPrefix(pipe.Tar, elimPrefix, layout);
+    const HRESULT check = CheckPrefix(pipe.Tar, elimPrefix, layout, progress);
     if (check != S_OK)
       return pipe.Finish(check);
     if (layout == kEmpty)
     {
       RINOK(pipe.Finish())
       RINOK(closer.Close())
-      return target->SetCompleted(&packSize);
+      RINOK(target->SetCompleted(&packSize))
+      return output.Commit();
     }
     if (layout == kDifferentRoot)
       pipe.UseSinglePass();
@@ -235,22 +298,36 @@ HRESULT ExtractTar(CCodecs *codecs, const CArc &outer, UInt64 packSize,
         ecs->Init(options.NtOptions, &censor, &pipe.Tar, progress, false, false,
             outDir, removeParts, false, packSize);
       }
+      if (pipe.Scan->Available())
+      {
+        if (layout == kMixedRoots)
+          pipe.UseFullProgress();
+        RINOK(pipe.Replay(op, packSize))
+      }
       else
       {
         const HRESULT res = pipe.Stop();
         // 已发现多个根目录，主动关闭读端时允许写端返回管道已截断。
         if (res != S_OK && res != k_My_HRESULT_WritingWasCut)
           return res;
+        RINOK(pipe.Start(op, outer.Archive, ecs, packSize >> 1, 1))
       }
-      RINOK(pipe.Start(op, outer.Archive, ecs, packSize >> 1, 1))
     }
   }
+  pipe.Tar.StripTarDots = !removeParts.IsEmpty();
   ecs->Is_elimPrefix_Mode = !removeParts.IsEmpty();
   CMyComPtr2_Create<IArchiveExtractCallback, CTarCallback> callback;
   callback->Target = target;
   callback->Progress = progress;
+  pipe.Tar.TarOutput = &output;
   const HRESULT result = pipe.Tar.Archive->Extract(NULL, (UInt32)(Int32)-1, 0, callback);
+  // Resolve deferred links only after both decoders have accepted the stream.
+  const HRESULT verified = pipe.Finish(result);
+  if (verified != S_OK)
+    output.Failed = true;
   const HRESULT closeResult = closer.Close();
-  RINOK(pipe.Finish(result == S_OK ? closeResult : result))
-  return target->SetCompleted(&packSize);
+  RINOK(verified)
+  RINOK(closeResult)
+  RINOK(target->SetCompleted(&packSize))
+  return output.Commit();
 }

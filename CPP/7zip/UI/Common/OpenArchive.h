@@ -285,6 +285,10 @@ public:
   CMyComPtr<IArchiveGetRawProps> GetRawProps;
   CMyComPtr<IArchiveGetRootProps> GetRootProps;
 
+  #ifdef Z7_COMPOUND_TAR
+  bool StripTarDots = false;
+  class CTarOutput *TarOutput = NULL;
+  #endif
   bool IsParseArc;
 
   bool IsTree;

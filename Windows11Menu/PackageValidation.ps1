@@ -164,7 +164,8 @@ function Assert-ReleaseBundle {
     $package = Join-Path $Directory '7-Zip-Menu-x64.msix'
     $setup = Join-Path $Directory '7-Zip-Menu-x64-Setup.exe'
     $certFile = Join-Path $Directory '7-Zip-Menu.cer'
-    foreach ($file in $package, $setup, $certFile) {
+    $msi = Join-Path $Directory '7-Zip-Menu-x64.msi'
+    foreach ($file in $package, $setup, $certFile, $msi) {
         if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing bundle file: $file" }
     }
     $identity = Get-PackageIdentity $package
@@ -174,6 +175,7 @@ function Assert-ReleaseBundle {
             $identity.Publisher -ne $cert.Subject) { throw 'MSIX identity does not match the project/certificate.' }
         Assert-BundleSignature $package $cert.Thumbprint $RequireTimestamp
         Assert-BundleSignature $setup $cert.Thumbprint $RequireTimestamp
+        Assert-BundleSignature $msi $cert.Thumbprint $RequireTimestamp
         if ((Get-BytesSha256 ([SevenZip.BundleResources]::Read($setup, 201))) -ne
             (Get-FileHash -LiteralPath $package -Algorithm SHA256).Hash) {
             throw 'Setup embedded MSIX differs from the release MSIX. Rebuild without -SkipSetup.'
@@ -187,4 +189,34 @@ function Assert-ReleaseBundle {
         }
         return $identity
     } finally { $cert.Dispose() }
+}
+
+function Test-ClassicProduct {
+    param($Entry)
+    if ($Entry.Publisher -ne 'Igor Pavlov' -or
+        $Entry.DisplayName -cnotmatch '^7-Zip ([0-9]{1,2})\.([0-9]{2})( \(x64\)| \(x64 edition\)| \(x86\))?$') { return $false }
+    $suffix = $Matches[3]
+    $location = $Entry.InstallLocation
+    if ($Entry.PSChildName -eq '7-Zip') {
+        if ($suffix -eq ' (x64 edition)') { return $false }
+    } else {
+        if ($suffix -and $suffix -ne ' (x64 edition)') { return $false }
+        $arch = if ($suffix) { '2' } else { '1' }
+        $id = '{23170F69-40C1-270' + $arch + '-' + $Matches[1].PadLeft(2,'0') + $Matches[2] + '-000001000000}'
+        if ($Entry.PSChildName -ne $id) { return $false }
+        if (!$location) {
+            $view = if ($suffix) { 'Registry64' } else { 'Registry32' }
+            $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey('LocalMachine', $view)
+            try {
+                $key = $base.OpenSubKey('Software\7-Zip')
+                if ($key) {
+                    try { $location = $key.GetValue($(if ($suffix) { 'Path64' } else { 'Path32' })) }
+                    finally { $key.Dispose() }
+                }
+            } finally { $base.Dispose() }
+        }
+    }
+    if ($location -notmatch '^[A-Za-z]:\\.') { return $false }
+    $file = Get-Item -LiteralPath (Join-Path $location '7zFM.exe') -ErrorAction SilentlyContinue
+    return ($file -and !$file.PSIsContainer -and !($file.Attributes -band [IO.FileAttributes]::ReparsePoint))
 }

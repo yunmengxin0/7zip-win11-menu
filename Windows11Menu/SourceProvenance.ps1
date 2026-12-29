@@ -1,8 +1,8 @@
 ﻿function Get-ProjectSourceFiles {
-    param([string]$Repo)
+    param([string]$Repo, [switch]$TrackedOnly)
     $root = (Get-Item -LiteralPath $Repo).FullName.TrimEnd('\')
     $snapshot = Join-Path $root 'BUILD-INFO.json'
-    if (Test-Path -LiteralPath $snapshot -PathType Leaf) {
+    if (!(Test-Path -LiteralPath (Join-Path $root '.git')) -and (Test-Path -LiteralPath $snapshot -PathType Leaf)) {
         # 源码包不依赖 Git；排除项目的构建产物、本地配置和旧来源记录。
         $pending = [Collections.Generic.Stack[string]]::new()
         $pending.Push($root)
@@ -20,7 +20,8 @@
             }
         })
     } elseif (Test-Path -LiteralPath (Join-Path $root '.git')) {
-        $tracked = @(& git -C $root -c core.quotepath=false ls-files --cached --others --exclude-standard)
+        $options = @(if (!$TrackedOnly) { '--others'; '--exclude-standard' })
+        $tracked = @(& git -C $root -c core.quotepath=false ls-files --cached @options)
         if ($LASTEXITCODE) { throw 'Cannot enumerate the source tree.' }
         $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
         $files = @($tracked | Where-Object { $seen.Add($_) -and (Test-Path -LiteralPath (Join-Path $root $_) -PathType Leaf) })
@@ -84,7 +85,7 @@ function Copy-BuildInputSnapshot {
 function Get-BuildSourceIdentity {
     param([string]$Repo, [object[]]$Inputs)
     $snapshot = Join-Path $Repo 'BUILD-INFO.json'
-    if (Test-Path -LiteralPath $snapshot -PathType Leaf) {
+    if (!(Test-Path -LiteralPath (Join-Path $Repo '.git')) -and (Test-Path -LiteralPath $snapshot -PathType Leaf)) {
         $origin = Get-Content -LiteralPath $snapshot -Raw | ConvertFrom-Json
         if ($origin.BaseCommit -notmatch '^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$' -or
             $origin.WorkingTreeDirty -isnot [bool] -or !$origin.Inputs) {
@@ -96,7 +97,7 @@ function Get-BuildSourceIdentity {
     }
     $commit = & git -C $Repo rev-parse HEAD
     if ($LASTEXITCODE) { throw 'Cannot read source commit.' }
-    $status = @(& git -C $Repo status --porcelain)
+    $status = @(& git -C $Repo status --porcelain --untracked-files=all)
     if ($LASTEXITCODE) { throw 'Cannot read source working tree status.' }
     [ordered]@{ BaseCommit = $commit; WorkingTreeDirty = ($status.Count -gt 0); SourceKind = 'Git' }
 }
@@ -141,13 +142,30 @@ function Assert-BuildOutputRecord {
     } finally { $msix.Dispose() }
 }
 
+function Assert-ReleaseSource {
+    param([string]$Repo, $Info)
+    if ($Info.WorkingTreeDirty -isnot [bool] -or $Info.WorkingTreeDirty) {
+        throw 'Dirty build cannot be published. Rebuild from a clean commit.'
+    }
+    if ($Info.SourceKind -ne 'Git' -or !(Test-Path -LiteralPath (Join-Path $Repo '.git')) -or
+        (Test-Path -LiteralPath (Join-Path $Repo 'BUILD-INFO.json'))) {
+        throw 'Official release requires a Git checkout and a Git build.'
+    }
+    $current = Get-BuildSourceIdentity -Repo $Repo
+    if ($current.BaseCommit -cne $Info.BaseCommit) { throw 'Build commit differs from HEAD.' }
+    if ($current.WorkingTreeDirty) { throw 'Dirty checkout cannot be published.' }
+}
+
 function Write-SourceArchive {
-    param([string]$Repo, [string]$Bundle, [string]$Destination, [Parameter(Mandatory)][version]$Version)
+    param([string]$Repo, [string]$Bundle, [string]$Destination, [Parameter(Mandatory)][version]$Version, [switch]$Candidate)
     $buildFile = Join-Path $Bundle 'BuildInfo.json'
-    $files = @(Get-ProjectSourceFiles $Repo)
-    $candidate = "$Destination.$([guid]::NewGuid()).tmp"
+    if (!$Candidate) {
+        Assert-ReleaseSource $Repo (Get-Content -LiteralPath $buildFile -Raw | ConvertFrom-Json)
+    }
+    $files = @(Get-ProjectSourceFiles $Repo -TrackedOnly:(!$Candidate))
+    $archiveTemp = "$Destination.$([guid]::NewGuid()).tmp"
     try {
-        $archive = [IO.Compression.ZipFile]::Open($candidate, [IO.Compression.ZipArchiveMode]::Create)
+        $archive = [IO.Compression.ZipFile]::Open($archiveTemp, [IO.Compression.ZipArchiveMode]::Create)
         try {
             foreach ($relative in $files) {
                 [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,
@@ -157,7 +175,7 @@ function Write-SourceArchive {
         } finally { $archive.Dispose() }
 
         # 校验从 ZIP 读出的字节；源码树上的后续编辑不会改变校验结果。
-        $archive = [IO.Compression.ZipFile]::OpenRead($candidate)
+        $archive = [IO.Compression.ZipFile]::OpenRead($archiveTemp)
         try {
             $reader = [IO.StreamReader]::new($archive.GetEntry('BUILD-INFO.json').Open())
             try { $info = $reader.ReadToEnd() | ConvertFrom-Json }
@@ -171,7 +189,23 @@ function Write-SourceArchive {
             $difference = Compare-BuildInputs -Actual $actual -Inputs $info.Inputs
             if ($difference) { throw "Build inputs changed: $difference. Rebuild before release." }
             Assert-BuildOutputRecord -Info $info -Bundle $Bundle -Version $Version
+            if (!$Candidate) { Assert-ReleaseSource $Repo $info }
         } finally { $archive.Dispose() }
-        [IO.File]::Move($candidate, $Destination)
-    } finally { [IO.File]::Delete($candidate) }
+        [IO.File]::Move($archiveTemp, $Destination)
+    } finally { [IO.File]::Delete($archiveTemp) }
+}
+
+function Assert-NativeMenu {
+    param([string]$Repo)
+    # Pin the classic menu to the two files in the 7-Zip 26.06 source archive.
+    $nativeFiles = @{
+        'ContextMenu.cpp' = '004070A218EB4C9BA4B9A55CF4D52C562887E83C7956E07E8376EE083F080D83'
+        'ContextMenu.h' = '57929076D723185B8C8F0A2F5A7EA38D7AB1D5BFBF47097E1F993CBF7AA5E418'
+    }
+    foreach ($name in $nativeFiles.Keys) {
+        $file = Join-Path $Repo "CPP\7zip\UI\Explorer\$name"
+        if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -ne $nativeFiles[$name]) {
+            throw "Native menu differs from upstream 7-Zip 26.06: $name"
+        }
+    }
 }

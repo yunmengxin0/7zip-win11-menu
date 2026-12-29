@@ -37,6 +37,10 @@
 #include "../Common/PropIDUtils.h"
 
 #include "ArchiveExtractCallback.h"
+#ifdef Z7_COMPOUND_TAR
+#include "CompoundTar.h"
+#include "TarOutput.h"
+#endif
 
 using namespace NWindows;
 using namespace NFile;
@@ -505,6 +509,10 @@ void CArchiveExtractCallback::CreateComplexDirectory(
 #ifdef _WIN32
       if (!CreateDir(fullPath))
         hres = GetLastError_noZero_HRESULT();
+      #ifdef Z7_COMPOUND_TAR
+      else if (_arc->TarOutput)
+        _arc->TarOutput->Directory(fullPath);
+      #endif
 #else
       mode_t mode = g_umask.mask;
       if (isFinalDir && _fi.Attrib_Defined)
@@ -585,6 +593,10 @@ HRESULT CArchiveExtractCallback::SendMessageError(const char *message, const FSt
 {
   UString s (message);
   AddPathToMessage(s, path);
+  #ifdef Z7_COMPOUND_TAR
+  if (_arc && _arc->TarOutput)
+    _arc->TarOutput->Failed = true;
+  #endif
   return _extractCallback2->MessageError(s);
 }
 
@@ -598,6 +610,10 @@ HRESULT CArchiveExtractCallback::SendMessageError_with_Error(HRESULT errorCode, 
     s += NError::MyFormatMessage(errorCode);
   }
   AddPathToMessage(s, path);
+  #ifdef Z7_COMPOUND_TAR
+  if (_arc && _arc->TarOutput)
+    _arc->TarOutput->Failed = true;
+  #endif
   return _extractCallback2->MessageError(s);
 }
 
@@ -617,6 +633,10 @@ HRESULT CArchiveExtractCallback::SendMessageError2(HRESULT errorCode, const char
   }
   AddPathToMessage(s, path1);
   AddPathToMessage(s, path2);
+  #ifdef Z7_COMPOUND_TAR
+  if (_arc && _arc->TarOutput)
+    _arc->TarOutput->Failed = true;
+  #endif
   return _extractCallback2->MessageError(s);
 }
 
@@ -946,6 +966,18 @@ HRESULT CArchiveExtractCallback::ReadLink()
       }
     }
   }
+  #ifdef Z7_COMPOUND_TAR
+  // TAR hard link targets are archive paths. Relative symlinks refer to
+  // their containing directory and must keep their original spelling.
+  if (_arc->StripTarDots && _link.Is_HardLink())
+  {
+    unsigned pos = 0;
+    while (_link.LinkPath[pos] == L'.' && IS_PATH_SEPAR(_link.LinkPath[pos + 1]))
+      pos += 2;
+    if (pos)
+      _link.LinkPath.DeleteFrontal(pos);
+  }
+  #endif
   _link.Normalize_to_RelativeSafe(_removePathParts);
   return S_OK;
 }
@@ -1159,6 +1191,10 @@ static void GetFiTimesCAM(const CProcessedFileInfo &fi, CFiTimesCAM &pt, const C
 
 void CArchiveExtractCallback::CreateFolders()
 {
+  #ifdef Z7_COMPOUND_TAR
+  if (_arc->TarOutput && _arc->TarOutput->ReuseParent(_item))
+    return;
+  #endif
   // 21.04 : we don't change original (_item.PathParts) here
   UStringVector pathParts = _item.PathParts;
 
@@ -1312,6 +1348,13 @@ HRESULT CArchiveExtractCallback::CheckExistFile(FString &fullProcessedPath, bool
         RINOK(SendMessageError(kCantAutoRename, fullProcessedPath))
         return E_FAIL;
       }
+      #ifdef Z7_COMPOUND_TAR
+      if (_arc->TarOutput)
+      {
+        RINOK(_arc->TarOutput->Backup(fullProcessedPath, &existPath))
+      }
+      else
+      #endif
       // MyMoveFile can rename folders. So it's OK to use it for folders too
       if (!MyMoveFile(fullProcessedPath, existPath))
       {
@@ -1321,6 +1364,15 @@ HRESULT CArchiveExtractCallback::CheckExistFile(FString &fullProcessedPath, bool
     }
     else // not Rename*
     {
+      #ifdef Z7_COMPOUND_TAR
+      if (_arc->TarOutput)
+      {
+        if (fileInfo.IsDir() || fileInfo.HasReparsePoint())
+          return SendMessageError("Cannot replace a directory or reparse point", fullProcessedPath);
+        RINOK(_arc->TarOutput->Backup(fullProcessedPath))
+      }
+      else
+      #endif
       if (fileInfo.IsDir())
       {
         // do we need to delete all files in folder?
@@ -1574,7 +1626,12 @@ HRESULT CArchiveExtractCallback::GetExtractStream(CMyComPtr<ISequentialOutStream
 #endif
   
   // printf("\n GetExtractStream Create_ALWAYS_or_Open_ALWAYS : %s\n", fullProcessedPath.Ptr());
+  #ifdef Z7_COMPOUND_TAR
+  if (_arc->TarOutput ? !_outFileStreamSpec->Create_NEW(fullProcessedPath) :
+      !_outFileStreamSpec->Create_ALWAYS_or_Open_ALWAYS(fullProcessedPath, !_isSplit))
+  #else
   if (!_outFileStreamSpec->Create_ALWAYS_or_Open_ALWAYS(fullProcessedPath, !_isSplit))
+  #endif
   {
     // if (::GetLastError() != ERROR_FILE_EXISTS || !isSplit)
     {
@@ -1583,6 +1640,10 @@ HRESULT CArchiveExtractCallback::GetExtractStream(CMyComPtr<ISequentialOutStream
     }
   }
   
+  #ifdef Z7_COMPOUND_TAR
+  if (_arc->TarOutput)
+    _arc->TarOutput->Created(fullProcessedPath, _outFileStreamSpec->File.GetHandle());
+  #endif
   SET_NEED_SET_OWNER
   _needSetAttrib = needSetAttrib;
 
@@ -1792,6 +1853,19 @@ Z7_COM7F_IMF(CArchiveExtractCallback::GetStream(const UInt32 index, ISequentialO
 
   // we can change (_item.PathParts) in this function
   UStringVector &pathParts = _item.PathParts;
+
+  #ifdef Z7_COMPOUND_TAR
+  if (_arc->TarOutput)
+    _arc->TarOutput->Observe(_item);
+  if (_arc->StripTarDots)
+  {
+    const unsigned dots = SkipTarDots(pathParts);
+    if (dots && dots == pathParts.Size() && _item.IsDir)
+      return S_OK;
+    if (dots)
+      pathParts.DeleteFrontal(dots);
+  }
+  #endif
 
   if (_wildcardCensor)
   {
@@ -2138,6 +2212,10 @@ HRESULT CArchiveExtractCallback::CloseFile()
         t.MTime_Defined ? &t.MTime : NULL);
   }
 
+  #ifdef Z7_COMPOUND_TAR
+  if (_arc->TarOutput)
+    _arc->TarOutput->Written(_outFileStreamSpec->File.GetHandle());
+  #endif
   RINOK(_outFileStreamSpec->Close())
   _outFileStream.Release();
 
@@ -2240,11 +2318,18 @@ HRESULT CArchiveExtractCallback::SetLink(
   _postLinks.Add(postLink);
   
   // file doesn't exist in most cases. So we don't check for error.
-  DeleteLinkFileAlways_or_RemoveEmptyDir(fullProcessedPath_from, false); // checkThatFileIsEmpty = false
+  #ifdef Z7_COMPOUND_TAR
+  if (!_arc->TarOutput)
+  #endif
+    DeleteLinkFileAlways_or_RemoveEmptyDir(fullProcessedPath_from, false); // checkThatFileIsEmpty = false
 
   NIO::COutFile outFile;
   if (!outFile.Create_NEW(fullProcessedPath_from))
     return SendMessageError("Cannot create temporary link file", fullProcessedPath_from);
+#ifdef Z7_COMPOUND_TAR
+  if (_arc->TarOutput)
+    _arc->TarOutput->Created(fullProcessedPath_from, outFile.GetHandle(), true);
+#endif
 #if 0 // 1 for debug
   // here we can write link path to temporary link file placeholder,
   // but empty placeholder is better, because we don't want to get any non-empty data instead of link file.
@@ -3228,6 +3313,10 @@ HRESULT CArchiveExtractCallback::CloseArc()
   HRESULT res = CloseReparseAndFile();
 #ifdef SUPPORT_LINKS
   {
+    #ifdef Z7_COMPOUND_TAR
+    if (_arc && _arc->TarOutput && _arc->TarOutput->Failed)
+      _postLinks.Clear();
+    #endif
     const HRESULT res2 = SetPostLinks();
     if (res == S_OK)
       res = res2;

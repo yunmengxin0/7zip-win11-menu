@@ -81,17 +81,56 @@ bool g_DisableUserQuestions;
 // #define ODS(sz) OutputDebugStringW(L#sz)
 #define ODS(sz)
 
+// Restrict the packaged classic CLSID to its native interfaces. The upstream
+// object owns all menu construction, numbering, bitmaps and dispatch.
+class CClassicMenu Z7_final:
+  public IContextMenu,
+  public IShellExtInit,
+  public IObjectWithSite,
+  public CMyUnknownImp
+{
+  Z7_COM_UNKNOWN_IMP_3_MT(IContextMenu, IShellExtInit, IObjectWithSite)
+
+  CZipContextMenu _native;
+  CMyComPtr<IUnknown> _site;
+
+  STDMETHOD(SetSite)(IUnknown *site) Z7_override
+  {
+    _site = site;
+    return S_OK;
+  }
+  STDMETHOD(GetSite)(REFIID iid, void **site) Z7_override
+  {
+    if (!site)
+      return E_POINTER;
+    *site = NULL;
+    return _site ? _site->QueryInterface(iid, site) : E_FAIL;
+  }
+  STDMETHOD(Initialize)(LPCITEMIDLIST folder, IDataObject *data, HKEY key) Z7_override
+    { return static_cast<IShellExtInit *>(&_native)->Initialize(folder, data, key); }
+  STDMETHOD(QueryContextMenu)(HMENU menu, UINT pos, UINT first, UINT last, UINT flags) Z7_override
+    { return static_cast<IContextMenu *>(&_native)->QueryContextMenu(menu, pos, first, last, flags); }
+  STDMETHOD(InvokeCommand)(LPCMINVOKECOMMANDINFO info) Z7_override
+    { return static_cast<IContextMenu *>(&_native)->InvokeCommand(info); }
+  STDMETHOD(GetCommandString)(UINT_PTR id, UINT type, UINT *reserved, LPSTR name, UINT size) Z7_override
+    { return static_cast<IContextMenu *>(&_native)->GetCommandString(id, type, reserved, name, size); }
+};
+
+HRESULT CreateModernMenu(REFIID iid, void **object);
+enum ERegistration { kOriginal, kClassicHandler, kModernHandler };
+
 class CShellExtClassFactory Z7_final:
   public IClassFactory,
   public CMyUnknownImp
 {
   Z7_COM_UNKNOWN_IMP_1_MT(IClassFactory)
+  const ERegistration _registration;
   
   STDMETHOD(CreateInstance)(LPUNKNOWN, REFIID, void**) Z7_override Z7_final;
   STDMETHOD(LockServer)(BOOL) Z7_override Z7_final;
 public:
-   CShellExtClassFactory()
-      { InterlockedIncrement(&g_DllRefCount); }
+  explicit CShellExtClassFactory(ERegistration registration):
+      _registration(registration) { InterlockedIncrement(&g_DllRefCount); }
   ~CShellExtClassFactory() { InterlockedDecrement(&g_DllRefCount); }
 };
 
@@ -104,24 +143,22 @@ Z7_COMWF_B CShellExtClassFactory::CreateInstance(LPUNKNOWN pUnkOuter,
   ConvertUInt32ToHex(riid.Data1, s);
   OutputDebugStringA(s);
   */
+  if (!ppvObj)
+    return E_POINTER;
   *ppvObj = NULL;
   if (pUnkOuter)
     return CLASS_E_NOAGGREGATION;
   
-  CZipContextMenu *shellExt;
-  try
-  {
-    shellExt = new CZipContextMenu;
-  }
-  catch(...) { return E_OUTOFMEMORY; }
-  if (!shellExt)
-    return E_OUTOFMEMORY;
-  
-  IContextMenu *ctxm = shellExt;
-  const HRESULT res = ctxm->QueryInterface(riid, ppvObj);
-  if (res != S_OK)
-    delete shellExt;
-  return res;
+  COM_TRY_BEGIN
+  if (_registration == kModernHandler)
+    return CreateModernMenu(riid, ppvObj);
+  CMyComPtr<IContextMenu> menu;
+  if (_registration == kClassicHandler)
+    menu = new CClassicMenu;
+  else
+    menu = new CZipContextMenu;
+  return menu->QueryInterface(riid, ppvObj);
+  COM_TRY_END
 }
 
 
@@ -184,6 +221,8 @@ STDAPI DllCanUnloadNow(void)
 STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
 {
   ODS("In DllGetClassObject\r\n");
+  if (!ppv)
+    return E_POINTER;
   *ppv = NULL;
   if (IsEqualIID(rclsid, CLSID_CZipContextMenu) || IsEqualIID(rclsid, CLSID_LocalExplorerMenu)
       || IsEqualIID(rclsid, CLSID_LocalClassicMenu))
@@ -191,7 +230,11 @@ STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, LPVOID* ppv)
     CShellExtClassFactory *cf;
     try
     {
-      cf = new CShellExtClassFactory;
+      const ERegistration registration =
+          IsEqualIID(rclsid, CLSID_LocalExplorerMenu) ? kModernHandler :
+          IsEqualIID(rclsid, CLSID_LocalClassicMenu) ? kClassicHandler :
+          kOriginal;
+      cf = new CShellExtClassFactory(registration);
     }
     catch(...) { return E_OUTOFMEMORY; }
     if (!cf)

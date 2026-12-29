@@ -225,7 +225,11 @@ static HRESULT DecompressArchive(
   else if (NName::IsAltPathPrefix(outDir)) {}
   #endif
   */
-  else if (!CreateComplexDir(outDir))
+  else if (
+      #ifdef Z7_COMPOUND_TAR
+      !compoundTar &&
+      #endif
+      !CreateComplexDir(outDir))
   {
     const HRESULT res = GetLastError_noZero_HRESULT();
     SetErrorMessage("Cannot create output directory", outDir, res, errorMessage);

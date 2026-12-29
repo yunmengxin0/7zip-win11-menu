@@ -16,6 +16,7 @@ if ($RecoverOnly) {
     if (Test-Path -LiteralPath $dist -PathType Container) { Invoke-WithArtifactStore $dist 'dist' {} }
     return
 }
+Assert-NativeMenu $repo
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('SevenZip-release-' + [guid]::NewGuid())
 [void][IO.Directory]::CreateDirectory($temp)
 try {

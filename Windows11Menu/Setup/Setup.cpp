@@ -3,6 +3,8 @@
 
 #include <windows.h>
 #include <commctrl.h>
+#include <msi.h>
+#include <regex>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shlwapi.h>
@@ -64,13 +66,15 @@ struct InstalledMsixInfo
     std::wstring fullName;
     std::wstring version;
     std::wstring installLocation;
+    bool healthy = false;
 };
 
 struct ClassicInstallInfo
 {
     std::wstring displayName;
     std::wstring displayVersion;
-    std::wstring uninstallString;
+    std::wstring uninstallExe;
+    std::wstring productCode;
     std::wstring installLocation;
 };
 
@@ -210,25 +214,6 @@ bool EqualsIgnoreCase(const std::wstring& a, const std::wstring& b)
         if (towlower(a[i]) != towlower(b[i])) return false;
     }
     return true;
-}
-
-bool StartsWithIgnoreCase(const std::wstring& s, const std::wstring& prefix)
-{
-    if (s.size() < prefix.size()) return false;
-    for (size_t i = 0; i < prefix.size(); ++i)
-    {
-        if (towlower(s[i]) != towlower(prefix[i])) return false;
-    }
-    return true;
-}
-
-std::wstring Trim(const std::wstring& s)
-{
-    size_t start = 0;
-    while (start < s.size() && iswspace(s[start])) ++start;
-    size_t end = s.size();
-    while (end > start && iswspace(s[end - 1])) --end;
-    return s.substr(start, end - start);
 }
 
 void WriteCliLine(const std::wstring& line)
@@ -685,21 +670,23 @@ bool RunElevatedSelfHelper(const std::wstring& args, DWORD& exitCode, std::wstri
     {
         DWORD e = GetLastError();
         if (e == ERROR_CANCELLED)
-            err = L"你取消了管理员权限授权，证书未导入。";
+            err = L"已取消管理员授权，证书操作未完成。";
         else
             err = L"请求管理员权限失败：" + FormatWin32Error(e);
         return false;
     }
 
-    if (sei.hProcess)
-    {
-        WaitForSingleObject(sei.hProcess, INFINITE);
-        GetExitCodeProcess(sei.hProcess, &exitCode);
-        CloseHandle(sei.hProcess);
-        return true;
-    }
     exitCode = 1;
-    return false;
+    if (!sei.hProcess)
+    {
+        err = L"未获得证书操作进程句柄，无法确认结果。";
+        return false;
+    }
+    const bool completed = WaitForSingleObject(sei.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(sei.hProcess, &exitCode);
+    if (!completed) err = L"无法确认管理员操作结果：" + FormatWin32Error(GetLastError());
+    CloseHandle(sei.hProcess);
+    return completed;
 }
 
 std::wstring ReadRegString(HKEY root, const std::wstring& subKey, const wchar_t* valueName, REGSAM extraFlags)
@@ -736,6 +723,48 @@ std::wstring ReadRegString(HKEY root, const std::wstring& subKey, const wchar_t*
     return val;
 }
 
+// Product identifiers follow DOC/7zip.wxs and C/Util/7zipInstall.
+bool IsClassicProduct(const std::wstring& key, const std::wstring& name, const std::wstring& publisher)
+{
+    if (!EqualsIgnoreCase(publisher, L"Igor Pavlov")) return false;
+    static const std::wregex pattern(LR"(7-Zip ([0-9]{1,2})\.([0-9]{2})( \(x64\)| \(x64 edition\)| \(x86\))?)");
+    std::wsmatch match;
+    if (!std::regex_match(name, match, pattern)) return false;
+    const std::wstring suffix = match[3];
+    if (EqualsIgnoreCase(key, L"7-Zip")) return suffix != L" (x64 edition)";
+    if (!suffix.empty() && suffix != L" (x64 edition)") return false;
+    std::wstring major = match[1];
+    if (major.size() == 1) major.insert(0, 1, L'0');
+    return EqualsIgnoreCase(key, std::wstring(L"{23170F69-40C1-270") + (suffix.empty() ? L"1-" : L"2-") +
+        major + match[2].str() + L"-000001000000}");
+}
+
+bool RegularFile(const std::wstring& path)
+{
+    DWORD attr = GetFileAttributesW(path.c_str());
+    return attr != INVALID_FILE_ATTRIBUTES && !(attr & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT));
+}
+
+bool StandardClassicDirectory(const std::wstring& location)
+{
+    for (const auto* folder : { &FOLDERID_ProgramFilesX64, &FOLDERID_ProgramFilesX86 })
+    {
+        PWSTR root = nullptr;
+        if (SUCCEEDED(SHGetKnownFolderPath(*folder, 0, nullptr, &root)))
+        {
+            const bool same = EqualsIgnoreCase(location, std::wstring(root) + L"\\7-Zip");
+            CoTaskMemFree(root);
+            if (same && !(GetFileAttributesW(location.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)) return true;
+        }
+    }
+    return false;
+}
+
+bool CanRemoveClassic(const ClassicInstallInfo& info)
+{
+    return !info.uninstallExe.empty() || !info.productCode.empty();
+}
+
 std::vector<ClassicInstallInfo> DetectClassicSevenZip()
 {
     std::vector<ClassicInstallInfo> results;
@@ -763,75 +792,48 @@ std::vector<ClassicInstallInfo> DetectClassicSevenZip()
             DWORD subLen = 256;
             LONG r = RegEnumKeyExW(baseKey, idx, subName, &subLen, nullptr, nullptr, nullptr, nullptr);
             if (r == ERROR_NO_MORE_ITEMS) break;
-            if (r != ERROR_SUCCESS) continue;
+            if (r != ERROR_SUCCESS) break;
 
             std::wstring fullKey = uninstallBase + L"\\" + subName;
             std::wstring disp = ReadRegString(scan.root, fullKey, L"DisplayName", scan.flags);
-            std::wstring uninst = ReadRegString(scan.root, fullKey, L"UninstallString", scan.flags);
+            if (!IsClassicProduct(subName, disp, ReadRegString(scan.root, fullKey, L"Publisher", scan.flags)))
+                continue;
+            const bool msi = subName[0] == L'{';
             std::wstring loc = ReadRegString(scan.root, fullKey, L"InstallLocation", scan.flags);
-            std::wstring ver = ReadRegString(scan.root, fullKey, L"DisplayVersion", scan.flags);
-
-            bool isClassic = false;
-            if (EqualsIgnoreCase(subName, L"7-Zip"))
+            if (msi && loc.empty())
+                loc = ReadRegString(scan.root, L"Software\\7-Zip", subName[18] == L'2' ? L"Path64" : L"Path32", scan.flags);
+            while (!loc.empty() && loc.back() == L'\\') loc.pop_back();
+            if (loc.size() < 4 || loc.substr(1, 2) != L":\\" || !RegularFile(loc + L"\\7zFM.exe"))
+                continue;
+            ClassicInstallInfo info;
+            info.displayName = disp;
+            info.displayVersion = ReadRegString(scan.root, fullKey, L"DisplayVersion", scan.flags);
+            info.installLocation = loc;
+            // Only machine installs qualify. Never run a command supplied by a registry entry.
+            if (scan.root == HKEY_LOCAL_MACHINE)
             {
-                isClassic = true;
-            }
-            else if (StartsWithIgnoreCase(disp, L"7-Zip ") || EqualsIgnoreCase(disp, L"7-Zip"))
-            {
-                if (!StartsWithIgnoreCase(disp, L"7-Zip Windows 11 Menu"))
-                    isClassic = true;
-            }
-
-            if (isClassic && (!uninst.empty() || !loc.empty()))
-            {
-                bool dup = false;
-                for (const auto& existing : results)
+                if (msi)
                 {
-                    if (EqualsIgnoreCase(existing.uninstallString, uninst) &&
-                        EqualsIgnoreCase(existing.displayName, disp))
-                    {
-                        dup = true;
-                        break;
-                    }
+                    wchar_t product[128] = {};
+                    DWORD length = ARRAYSIZE(product);
+                    if (MsiGetProductInfoExW(subName, nullptr, MSIINSTALLCONTEXT_MACHINE,
+                        INSTALLPROPERTY_INSTALLEDPRODUCTNAME, product, &length) == ERROR_SUCCESS &&
+                        EqualsIgnoreCase(product, disp))
+                        info.productCode = subName;
                 }
-                if (!dup)
+                else if (StandardClassicDirectory(loc))
                 {
-                    ClassicInstallInfo info;
-                    info.displayName = disp.empty() ? L"7-Zip (旧版)" : disp;
-                    info.displayVersion = ver;
-                    info.uninstallString = uninst;
-                    info.installLocation = loc;
-                    results.push_back(std::move(info));
+                    const auto exe = loc + L"\\Uninstall.exe";
+                    const auto command = ReadRegString(scan.root, fullKey, L"UninstallString", scan.flags);
+                    if (RegularFile(exe) && EqualsIgnoreCase(command, L"\"" + exe + L"\""))
+                        info.uninstallExe = exe;
                 }
             }
+            if (std::none_of(results.begin(), results.end(), [&](const ClassicInstallInfo& other) {
+                return EqualsIgnoreCase(other.installLocation, loc) && EqualsIgnoreCase(other.displayName, disp);
+            })) results.push_back(std::move(info));
         }
         RegCloseKey(baseKey);
-    }
-
-    if (results.empty())
-    {
-        const wchar_t* fallbackPaths[] = {
-            L"%ProgramFiles%\\7-Zip\\7zFM.exe",
-            L"%ProgramFiles(x86)%\\7-Zip\\7zFM.exe",
-        };
-        for (const wchar_t* raw : fallbackPaths)
-        {
-            wchar_t expanded[MAX_PATH] = {};
-            if (ExpandEnvironmentStringsW(raw, expanded, MAX_PATH) > 0 &&
-                GetFileAttributesW(expanded) != INVALID_FILE_ATTRIBUTES)
-            {
-                std::wstring dir = expanded;
-                size_t slash = dir.find_last_of(L'\\');
-                if (slash != std::wstring::npos) dir.resize(slash);
-                ClassicInstallInfo info;
-                info.displayName = L"原版 7-Zip 目录残留";
-                info.installLocation = dir;
-                std::wstring uninstExe = dir + L"\\Uninstall.exe";
-                if (GetFileAttributesW(uninstExe.c_str()) != INVALID_FILE_ATTRIBUTES)
-                    info.uninstallString = L"\"" + uninstExe + L"\"";
-                results.push_back(std::move(info));
-            }
-        }
     }
     return results;
 }
@@ -870,105 +872,47 @@ bool CheckWindows11OrLater(std::wstring& osDesc)
     return ver.dwMajorVersion > 10 || (ver.dwMajorVersion == 10 && ver.dwBuildNumber >= 22000);
 }
 
-void SplitCommandLinePath(const std::wstring& cmdRaw, std::wstring& file, std::wstring& params)
+bool ClassicExitResult(DWORD code, std::wstring& err)
 {
-    std::wstring cmd = Trim(cmdRaw);
-    file.clear();
-    params.clear();
-    if (cmd.empty()) return;
-
-    if (cmd.front() == L'"')
+    if (!code) return true;
+    if (code == ERROR_INSTALL_USEREXIT || code == ERROR_CANCELLED)
+        err = L"已取消卸载旧版 7-Zip。";
+    else if (code == ERROR_SUCCESS_REBOOT_REQUIRED || code == ERROR_SUCCESS_REBOOT_INITIATED)
     {
-        size_t close = cmd.find(L'"', 1);
-        if (close != std::wstring::npos)
-        {
-            file = cmd.substr(1, close - 1);
-            params = Trim(cmd.substr(close + 1));
-        }
-        else
-        {
-            file = cmd.substr(1);
-        }
-        return;
-    }
-
-    auto isExistingFile = [](const std::wstring& candidate) -> bool {
-        DWORD attr = GetFileAttributesW(candidate.c_str());
-        return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
-    };
-
-    // Unquoted full path with spaces (e.g. C:\Program Files\7-Zip\Uninstall.exe)
-    if (isExistingFile(cmd))
-    {
-        file = cmd;
-        return;
-    }
-
-    // Try progressively longer prefixes ending before spaces to handle unquoted paths + args.
-    size_t pos = 0;
-    while ((pos = cmd.find(L' ', pos)) != std::wstring::npos)
-    {
-        std::wstring cand = Trim(cmd.substr(0, pos));
-        if (!cand.empty() && isExistingFile(cand))
-        {
-            file = cand;
-            params = Trim(cmd.substr(pos + 1));
-            return;
-        }
-        ++pos;
-    }
-
-    // Fallback: match ".exe " boundary (e.g. MsiExec.exe /X{GUID}) or first space.
-    std::wstring lower = cmd;
-    std::transform(lower.begin(), lower.end(), lower.begin(), [](wchar_t c) { return static_cast<wchar_t>(towlower(c)); });
-    size_t exePos = lower.find(L".exe ");
-    if (exePos != std::wstring::npos)
-    {
-        file = Trim(cmd.substr(0, exePos + 4));
-        params = Trim(cmd.substr(exePos + 5));
-        return;
-    }
-
-    size_t sp = cmd.find(L' ');
-    if (sp != std::wstring::npos)
-    {
-        file = cmd.substr(0, sp);
-        params = Trim(cmd.substr(sp + 1));
+        err = L"卸载旧版需要重启 Windows，重启后请核对菜单。";
+        return true;
     }
     else
-    {
-        file = cmd;
-    }
+        err = L"卸载旧版失败，退出码 " + std::to_wstring(code) + L"。";
+    return false;
 }
 
 bool LaunchClassicUninstaller(const ClassicInstallInfo& info, std::wstring& err)
 {
-    std::wstring cmd = Trim(info.uninstallString);
-    if (cmd.empty())
+    const auto current = DetectClassicSevenZip();
+    if (!CanRemoveClassic(info) || std::none_of(current.begin(), current.end(), [&](const ClassicInstallInfo& c) {
+        return c.displayName == info.displayName && c.displayVersion == info.displayVersion &&
+            c.installLocation == info.installLocation && c.productCode == info.productCode &&
+            c.uninstallExe == info.uninstallExe;
+    }))
     {
-        err = L"未找到该旧版 7-Zip 的卸载程序，请先在系统“已安装的应用”中手动卸载。";
+        err = L"旧版安装信息无法确认，已跳过。请在系统设置中手动检查。";
         return false;
     }
-
-    std::wstring file;
+    std::wstring file = info.uninstallExe;
     std::wstring params;
-    SplitCommandLinePath(cmd, file, params);
-
-    // MSI uninstall strings often store /I{GUID} or -I{GUID} instead of /X{GUID}.
-    if (StartsWithIgnoreCase(file, L"MsiExec") || file.find(L"msiexec.exe") != std::wstring::npos ||
-        file.find(L"MsiExec.exe") != std::wstring::npos)
+    if (!info.productCode.empty())
     {
-        for (const wchar_t* pat : { L"/I", L"/i", L"-I", L"-i" })
+        wchar_t system[MAX_PATH] = {};
+        UINT count = GetSystemDirectoryW(system, ARRAYSIZE(system));
+        if (!count || count >= ARRAYSIZE(system))
         {
-            size_t pos = params.find(pat);
-            if (pos != std::wstring::npos)
-            {
-                params[pos + 1] = L'X';
-                break;
-            }
+            err = L"无法定位 Windows Installer。";
+            return false;
         }
+        file = std::wstring(system) + L"\\msiexec.exe";
+        params = L"/x " + info.productCode + L" /norestart";
     }
-
     SHELLEXECUTEINFOW sei = {};
     sei.cbSize = sizeof(sei);
     sei.fMask = SEE_MASK_NOCLOSEPROCESS;
@@ -986,12 +930,22 @@ bool LaunchClassicUninstaller(const ClassicInstallInfo& info, std::wstring& err)
             err = L"启动旧版 7-Zip 卸载程序失败：" + FormatWin32Error(e);
         return false;
     }
-    if (sei.hProcess)
+    if (!sei.hProcess)
     {
-        WaitForSingleObject(sei.hProcess, INFINITE);
-        CloseHandle(sei.hProcess);
+        err = L"未获得卸载进程句柄，无法确认结果。";
+        return false;
     }
-    return true;
+    DWORD code = 0;
+    const bool completed = WaitForSingleObject(sei.hProcess, INFINITE) == WAIT_OBJECT_0 &&
+        GetExitCodeProcess(sei.hProcess, &code);
+    const DWORD error = completed ? 0 : GetLastError();
+    CloseHandle(sei.hProcess);
+    if (!completed)
+    {
+        err = L"无法确认卸载结果：" + FormatWin32Error(error);
+        return false;
+    }
+    return ClassicExitResult(code, err);
 }
 
 template <typename Fn>
@@ -1159,6 +1113,14 @@ bool QueryPackagesMta(bool allUsers, std::vector<InstalledMsixInfo>& list, std::
                 if (SUCCEEDED(item->get_Path(loc.GetAddressOf())) && loc.IsValid())
                     info.installLocation = loc.GetRawBuffer(nullptr);
             }
+            if (!allUsers)
+            {
+                ComPtr<AppModel::IPackage3> details;
+                ComPtr<AppModel::IPackageStatus> status;
+                boolean ok = FALSE;
+                info.healthy = SUCCEEDED(pkg.As(&details)) && SUCCEEDED(details->get_Status(&status)) &&
+                    status && SUCCEEDED(status->VerifyIsOK(&ok)) && ok;
+            }
             list.push_back(std::move(info));
         }
         if (FAILED(hr = it->MoveNext(&hasCurrent))) return fail(hr);
@@ -1250,7 +1212,86 @@ DeployResult InstallMsixPackage(const std::wstring& msixPath, bool allowDowngrad
     return result;
 }
 
-DeployResult UninstallMsixPackages()
+constexpr wchar_t kUpgradeCode[] = L"{8E845666-D44C-4A3C-9F37-E4C8308D2B12}";
+constexpr wchar_t kMsiHelp[] = L"此安装由 MSI 管理。请用对应 MSI 修复或升级，卸载时请选择系统设置中带 (MSI) 的条目。";
+
+bool ReadMsiOwner(std::wstring& version, std::wstring& err)
+{
+    version.clear();
+    for (DWORD index = 0;; ++index)
+    {
+        wchar_t code[39] = {};
+        UINT rc = MsiEnumRelatedProductsW(kUpgradeCode, 0, index, code);
+        if (rc == ERROR_NO_MORE_ITEMS) return true;
+        if (rc == ERROR_SUCCESS)
+        {
+            wchar_t value[64] = {};
+            DWORD length = ARRAYSIZE(value);
+            rc = MsiGetProductInfoExW(code, nullptr, MSIINSTALLCONTEXT_USERUNMANAGED,
+                INSTALLPROPERTY_VERSIONSTRING, value, &length);
+            if (rc == ERROR_UNKNOWN_PRODUCT) continue;
+            if (rc == ERROR_SUCCESS && length && version.empty())
+            {
+                version = value;
+                continue;
+            }
+        }
+        err = L"无法唯一确认当前用户的 MSI 安装状态，请检查 Windows Installer。错误码 " + std::to_wstring(rc);
+        return false;
+    }
+}
+
+std::wstring MsiVersion(const std::wstring& package)
+{
+    std::array<unsigned, 4> parts{};
+    if (!ParsePackageVersion(package, parts) || parts[2] > 255 || parts[3] > 255) return {};
+    return std::to_wstring(parts[0]) + L"." + std::to_wstring(parts[1]) + L"." +
+        std::to_wstring(parts[2] * 256 + parts[3]);
+}
+
+bool IsWrapperDriver(const std::wstring& version)
+{
+    PWSTR root = nullptr;
+    if (version.empty() || version != MsiVersion(APP_VER_STR) ||
+        FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &root))) return false;
+    const auto path = std::wstring(root) + L"\\SevenZipMenuInstaller\\7-Zip-Menu-x64-Setup.exe";
+    CoTaskMemFree(root);
+    return EqualsIgnoreCase(path, GetSelfExePath());
+}
+
+bool AllowStandalone(std::wstring& err)
+{
+    std::wstring version;
+    if (!ReadMsiOwner(version, err)) return false;
+    if (version.empty()) return true;
+    err = kMsiHelp;
+    return false;
+}
+
+bool ExpectedPackage(const std::vector<InstalledMsixInfo>& packages, const std::wstring& target)
+{
+    if (target.empty()) return packages.empty();
+    return packages.size() == 1 && packages.front().version == target && packages.front().healthy;
+}
+
+bool VerifyDeployment(const std::wstring& target, std::wstring& err)
+{
+    std::vector<InstalledMsixInfo> packages;
+    if (!QueryInstalledPackages(packages, err)) return false;
+    if (ExpectedPackage(packages, target)) return true;
+    err = target.empty() ? L"卸载后仍检测到菜单包，请重新检查安装状态。" :
+        L"部署后未找到唯一且状态正常的目标菜单包 " + target + L"，请修复安装。";
+    return false;
+}
+
+bool OwnsEveryPackage(const std::vector<InstalledMsixInfo>& packages, const std::wstring& target)
+{
+    return std::all_of(packages.begin(), packages.end(), [&](const InstalledMsixInfo& item) {
+        return item.version == target;
+    });
+}
+
+DeployResult UninstallMsixPackages(bool driver, bool& preserved)
 {
     DeployResult result;
     result.ok = true;
@@ -1265,6 +1306,11 @@ DeployResult UninstallMsixPackages()
             return;
         }
         if (pkgs.empty()) return;
+        if (driver && !OwnsEveryPackage(pkgs, APP_VER_STR))
+        {
+            preserved = true;
+            return;
+        }
 
         ComPtr<IInspectable> insp;
         HStringReference pmClass(RuntimeClass_Windows_Management_Deployment_PackageManager);
@@ -1541,8 +1587,9 @@ bool RunWithProgressDialog(
     return state.ok;
 }
 
-bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPath, const CertDetails& certDetails, std::wstring& err, bool allowDowngrade = false, ProgressTaskState* progress = nullptr)
+bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPath, const CertDetails& certDetails, std::wstring& err, bool allowDowngrade = false, ProgressTaskState* progress = nullptr, bool driver = false)
 {
+    if (!driver && !AllowStandalone(err)) return false;
     std::wstring osDesc;
     if (!CheckWindows11OrLater(osDesc))
     {
@@ -1598,19 +1645,29 @@ bool PerformInstallCore(const std::wstring& msixPath, const std::wstring& cerPat
         return false;
     }
 
+    if (!VerifyDeployment(APP_VER_STR, err)) return false;
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
     return true;
 }
 
-bool PerformUninstallCore(bool removeCert, const CertDetails& certDetails, std::wstring& err, ProgressTaskState* progress = nullptr)
+bool PerformUninstallCore(bool removeCert, const CertDetails& certDetails, std::wstring& err, ProgressTaskState* progress = nullptr, bool driver = false)
 {
+    if (!driver && !AllowStandalone(err)) return false;
     SetProgressStatus(progress, L"正在从当前用户移除 7-Zip Windows 11 右键菜单...");
-    DeployResult dep = UninstallMsixPackages();
+    bool preserved = false;
+    DeployResult dep = UninstallMsixPackages(driver, preserved);
     if (!dep.ok)
     {
         err = dep.errorText;
         return false;
     }
+
+    if (preserved)
+    {
+        err = L"已保留与此 MSI 版本不同的菜单包。";
+        return true;
+    }
+    if (!VerifyDeployment(L"", err)) return false;
 
     if (removeCert && IsCertTrustedInTrustedPeople(certDetails.thumbprint))
     {
@@ -1709,6 +1766,12 @@ int RunInteractiveGui()
         ShowErrorDialog(L"无法确认安装状态", err);
         return 1;
     }
+    std::wstring owner;
+    if (!ReadMsiOwner(owner, err))
+    {
+        ShowErrorDialog(L"无法确认安装状态", err);
+        return 1;
+    }
     bool isInstalled = !installed.empty();
     bool certTrusted = IsCertTrustedInTrustedPeople(certDetails.thumbprint);
     auto classics = DetectClassicSevenZip();
@@ -1728,6 +1791,14 @@ int RunInteractiveGui()
         : L"安装时先验证 Windows 签名信任；需要导入证书时才请求管理员授权，程序安装到当前用户\n";
     content += L"• 证书指纹：" + certDetails.thumbprint;
 
+    if (!owner.empty())
+    {
+        content += L"\n\nMSI " + owner + L"。 " + kMsiHelp;
+        if (!isInstalled || MsiVersion(installed.front().version) != owner)
+            content += L"\nMSI 和菜单包版本不一致或菜单包缺失。";
+    }
+    if (isInstalled && (installed.size() != 1 || !installed.front().healthy))
+        content += L"\n菜单包状态异常，请修复安装。";
     if (hasClassic)
     {
         content += L"\n\n⚠ 检测到本机已安装原版 7-Zip：";
@@ -1749,10 +1820,10 @@ int RunInteractiveGui()
     std::wstring installLabel = isInstalled
         ? (L"升级 / 修复安装到 " + std::wstring(APP_UPSTREAM_VERSION) + L"\n保留现有 7-Zip 设置并更新右键菜单与开始菜单入口")
         : L"一键安装 7-Zip（推荐）\n自动信任证书并为当前用户完成安装，无需解压或命令行";
-    buttons.push_back({ kBtnInstall, installLabel.c_str() });
+    if (owner.empty()) buttons.push_back({ kBtnInstall, installLabel.c_str() });
 
     std::wstring uninstallLabel = L"卸载 7-Zip Windows 11 右键菜单\n从当前用户移除应用，并可选择一并清理本机签名证书";
-    if (isInstalled || certTrusted)
+    if (owner.empty() && (isInstalled || certTrusted))
         buttons.push_back({ kBtnUninstall, uninstallLabel.c_str() });
     if (isInstalled)
         buttons.push_back({ kBtnCompatibility, L"菜单兼容设置\nWindows 更新后菜单缺失或重复时，可切换恢复模式" });
@@ -1768,7 +1839,7 @@ int RunInteractiveGui()
     cfg.pszContent = content.c_str();
     cfg.pButtons = buttons.data();
     cfg.cButtons = static_cast<UINT>(buttons.size());
-    cfg.nDefaultButton = kBtnInstall;
+    cfg.nDefaultButton = owner.empty() ? kBtnInstall : IDCANCEL;
 
     int chosen = 0;
     if (FAILED(TaskDialogIndirect(&cfg, &chosen, nullptr, nullptr)) || chosen == IDCANCEL)
@@ -1802,19 +1873,19 @@ int RunInteractiveGui()
             allowDowngrade = true;
             err.clear();
         }
-        if (hasClassic)
+        if (std::any_of(classics.begin(), classics.end(), CanRemoveClassic))
         {
             constexpr int kBtnUninstallClassic = 2001;
             constexpr int kBtnKeepClassic = 2002;
             const TASKDIALOG_BUTTON conflictBtns[] = {
-                { kBtnUninstallClassic, L"安装新版成功后卸载旧版（推荐）\n新版安装失败时保留旧版；成功后调用原版卸载程序清理重复入口" },
+                { kBtnUninstallClassic, L"安装新版成功后卸载下列可卸载的旧版\n新版安装失败时保留旧版；成功后调用原版卸载程序清理重复入口" },
                 { kBtnKeepClassic,      L"保留旧版 7-Zip，继续并存安装\n不影响现有原版目录与默认关联" },
             };
 
             std::wstring cMsg = L"检测到以下原版 7-Zip：\n";
             for (const auto& c : classics)
             {
-                cMsg += L"• " + c.displayName;
+                cMsg += (CanRemoveClassic(c) ? L"• 可卸载 " : L"• 仅提示，保留 ") + c.displayName;
                 if (!c.installLocation.empty()) cMsg += L" [" + c.installLocation + L"]";
                 cMsg += L"\n";
             }
@@ -1830,7 +1901,7 @@ int RunInteractiveGui()
             cCfg.pszContent = cMsg.c_str();
             cCfg.pButtons = conflictBtns;
             cCfg.cButtons = ARRAYSIZE(conflictBtns);
-            cCfg.nDefaultButton = kBtnUninstallClassic;
+            cCfg.nDefaultButton = kBtnKeepClassic;
 
             int conflictChoice = 0;
             if (FAILED(TaskDialogIndirect(&cCfg, &conflictChoice, nullptr, nullptr)) || conflictChoice == IDCANCEL)
@@ -1871,8 +1942,9 @@ int RunInteractiveGui()
             for (const auto& c : classics)
             {
                 std::wstring uninstallError;
-                if (!LaunchClassicUninstaller(c, uninstallError))
-                    cleanupWarning += uninstallError + L"\n";
+                if (!CanRemoveClassic(c)) continue;
+                if (!LaunchClassicUninstaller(c, uninstallError) || !uninstallError.empty())
+                    cleanupWarning += c.displayName + L" " + uninstallError + L"\n";
             }
             if (!DetectClassicSevenZip().empty())
                 cleanupWarning += L"旧版尚未完全卸载。新版已可用，可在系统“已安装的应用”中继续卸载旧版以清除重复入口。";
@@ -1900,8 +1972,8 @@ int RunInteractiveGui()
         doneCfg.dwFlags = TDF_USE_COMMAND_LINKS | TDF_ALLOW_DIALOG_CANCELLATION | TDF_SIZE_TO_CONTENT;
         doneCfg.dwCommonButtons = TDCBF_CLOSE_BUTTON;
         doneCfg.pszWindowTitle = kAppTitle;
-        doneCfg.pszMainIcon = MAKEINTRESOURCEW(IDI_APP_ICON);
-        doneCfg.pszMainInstruction = L"安装成功！";
+        doneCfg.pszMainIcon = cleanupWarning.empty() ? MAKEINTRESOURCEW(IDI_APP_ICON) : TD_WARNING_ICON;
+        doneCfg.pszMainInstruction = cleanupWarning.empty() ? L"安装成功！" : L"新版安装成功，请核对旧版卸载结果";
         doneCfg.pszContent = doneText.c_str();
         doneCfg.pButtons = doneBtns;
         doneCfg.cButtons = ARRAYSIZE(doneBtns);
@@ -1990,6 +2062,7 @@ int RunCliMode(int argc, wchar_t** argv)
     bool removeCert = false;
     bool allowDowngrade = false;
     bool quiet = false;
+    bool driver = false;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -2000,6 +2073,15 @@ int RunCliMode(int argc, wchar_t** argv)
         else if (EqualsIgnoreCase(arg, L"--remove-cert")) removeCert = true;
         else if (EqualsIgnoreCase(arg, L"--allow-downgrade")) allowDowngrade = true;
         else if (EqualsIgnoreCase(arg, L"--quiet") || EqualsIgnoreCase(arg, L"/S")) quiet = true;
+        else if (EqualsIgnoreCase(arg, L"--msi-driver") && i + 1 < argc && !driver)
+        {
+            if (!IsWrapperDriver(argv[++i]))
+            {
+                WriteCliLine(L"ERROR: MSI driver path or version mismatch.");
+                return 1;
+            }
+            driver = true;
+        }
         else if (EqualsIgnoreCase(arg, L"--help") || EqualsIgnoreCase(arg, L"-h") || EqualsIgnoreCase(arg, L"/?"))
         {
             WriteCliLine(L"7-Zip Windows 11 Menu Setup " APP_VER_STR);
@@ -2018,7 +2100,7 @@ int RunCliMode(int argc, wchar_t** argv)
     }
 
     if ((static_cast<int>(modeStatus) + modeInstall + modeUninstall) != 1 ||
-        (allowDowngrade && !modeInstall) || (removeCert && !modeUninstall))
+        (driver && (!quiet || modeStatus || allowDowngrade || removeCert)) || (allowDowngrade && !modeInstall) || (removeCert && !modeUninstall))
     {
         WriteCliLine(L"ERROR: Choose exactly one of --status, --install, --uninstall; see --help.");
         return 1;
@@ -2045,6 +2127,18 @@ int RunCliMode(int argc, wchar_t** argv)
             WriteCliLine(L"ERROR: " + err);
             return 1;
         }
+        std::wstring owner;
+        if (!ReadMsiOwner(owner, err))
+        {
+            WriteCliLine(L"ERROR: " + err);
+            return 1;
+        }
+        WriteCliLine(L"MsiVersion=" + (owner.empty() ? std::wstring(L"none") : owner));
+        WriteCliLine(std::wstring(L"PackageStatus=") + (installed.empty() ? L"missing" :
+            (installed.size() == 1 && installed.front().healthy ? L"ok" : L"unhealthy")));
+        if (!owner.empty() && (installed.size() != 1 || !installed.front().healthy ||
+            owner != MsiVersion(installed.front().version)))
+            WriteCliLine(L"WARN: MSI and MSIX inconsistent. Repair or upgrade with MSI.");
         auto classics = DetectClassicSevenZip();
         bool trusted = IsCertTrustedInTrustedPeople(certDetails.thumbprint);
         WriteCliLine(L"SetupVersion=" APP_VER_STR);
@@ -2087,7 +2181,7 @@ int RunCliMode(int argc, wchar_t** argv)
             if (!quiet) ShowErrorDialog(L"校验安装包失败", err);
             return 1;
         }
-        if (!PerformInstallCore(msixPath, cerPath, certDetails, err, allowDowngrade))
+        if (!PerformInstallCore(msixPath, cerPath, certDetails, err, allowDowngrade, nullptr, driver))
         {
             WriteCliLine(L"ERROR: " + err);
             if (!quiet) ShowErrorDialog(L"安装失败", err);
@@ -2105,13 +2199,13 @@ int RunCliMode(int argc, wchar_t** argv)
             WriteCliLine(L"ERROR: Another Setup.exe instance is already running.");
             return 1;
         }
-        if (!PerformUninstallCore(removeCert, certDetails, err))
+        if (!PerformUninstallCore(removeCert, certDetails, err, nullptr, driver))
         {
             WriteCliLine(L"ERROR: " + err);
             if (!quiet) ShowErrorDialog(L"卸载失败", err);
             return 1;
         }
-        WriteCliLine(L"OK: Uninstalled");
+        if (!driver || err.empty()) WriteCliLine(L"OK: Uninstalled");
         if (!err.empty()) WriteCliLine(L"WARN: " + err);
         return 0;
     }

@@ -1,8 +1,12 @@
-﻿param([string]$OldSetup, [switch]$IncludeInstalled)
+﻿param([string]$OldSetup, [switch]$IncludeInstalled, [string]$Dist)
 $ErrorActionPreference = 'Stop'
 $project = Split-Path $PSScriptRoot -Parent
 $repo = Split-Path $project -Parent
 . (Join-Path $project 'ReleasePublication.ps1')
+. (Join-Path $project 'SourceProvenance.ps1')
+Assert-NativeMenu $repo
+if (!$Dist) { $Dist = Join-Path $project 'dist' }
+$Dist = (Get-Item -LiteralPath $Dist).FullName
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('SevenZip-tests-' + [guid]::NewGuid())
 [void][IO.Directory]::CreateDirectory($temp)
 try {
@@ -18,7 +22,7 @@ try {
     $setupTest = Join-Path $temp 'SetupContract.exe'
     & cl /nologo /std:c++17 /EHsc /W4 /utf-8 /DUNICODE /D_UNICODE /I $temp `
         "/Fe:$setupTest" "/Fo:$temp\SetupContract.obj" (Join-Path $PSScriptRoot 'SetupContract.cpp') `
-        (Join-Path $temp 'SetupContract.res') user32.lib shell32.lib comctl32.lib advapi32.lib crypt32.lib wintrust.lib ole32.lib runtimeobject.lib shlwapi.lib version.lib /link /SUBSYSTEM:CONSOLE
+        (Join-Path $temp 'SetupContract.res') user32.lib shell32.lib comctl32.lib advapi32.lib crypt32.lib wintrust.lib ole32.lib runtimeobject.lib shlwapi.lib version.lib msi.lib /link /SUBSYSTEM:CONSOLE
     if ($LASTEXITCODE) { throw 'Installer contract compilation failed.' }
     & $setupTest
     if ($LASTEXITCODE) { throw 'Installer contract failed.' }
@@ -34,9 +38,11 @@ try {
     $zip = Join-Path $temp 'archive.zip'
     [IO.Compression.ZipFile]::CreateFromDirectory($fixtureDir, $zip)
     $dll = Join-Path $temp '7-zip.dll'
-    $dist = Join-Path $project 'dist'
-    Invoke-WithArtifactStore $dist 'dist' {
-        $package = [IO.Compression.ZipFile]::OpenRead((Join-Path $dist '7-Zip-Menu-x64.msix'))
+    Invoke-WithArtifactStore $Dist 'dist' {
+        $build = Get-Content -LiteralPath (Join-Path $Dist 'BuildInfo.json') -Raw | ConvertFrom-Json
+        Write-Output "Testing $($build.Version) from $Dist"
+        if ($build.Version -ne $version) { Write-Warning "源码清单为 $version。可用 -Dist 指定其他构建目录。" }
+        $package = [IO.Compression.ZipFile]::OpenRead((Join-Path $Dist '7-Zip-Menu-x64.msix'))
         try {
             foreach ($name in '7-zip.dll','7zG.exe','7z.dll','7z.exe') {
                 $entry = $package.GetEntry($name)
@@ -53,9 +59,11 @@ try {
             if ($LASTEXITCODE) { throw "Registered menu contract failed for $target" }
         }
     }
+    & (Join-Path $PSScriptRoot 'MenuActionsContract.ps1') -Runtime $temp -MenuTest $menuTest -Plain $plain -Zip $zip
+    if (!$?) { throw '菜单操作回归测试失败。' }
     & (Join-Path $PSScriptRoot 'ExtractionContract.ps1') -Runtime $temp -MenuTest $menuTest
     if (!$?) { throw '解压回归测试失败。' }
-    & (Join-Path $PSScriptRoot 'ReleaseContract.ps1') -OldSetup $OldSetup
+    & (Join-Path $PSScriptRoot 'ReleaseContract.ps1') -OldSetup $OldSetup -Dist $Dist
     if (!$?) { throw 'Release contract failed.' }
 } finally {
     $resolved = [IO.Path]::GetFullPath($temp)

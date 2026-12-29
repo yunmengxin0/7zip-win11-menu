@@ -25,6 +25,32 @@ int wmain()
     try
     {
         std::wstring err;
+        const auto author = L"Igor Pavlov";
+        Require(IsClassicProduct(L"7-Zip", L"7-Zip 26.06 (x64)", author) &&
+            IsClassicProduct(L"7-Zip", L"7-Zip 26.06", author), "Official EXE not recognized");
+        Require(IsClassicProduct(L"{23170F69-40C1-2702-2606-000001000000}", L"7-Zip 26.06 (x64 edition)", author) &&
+            IsClassicProduct(L"{23170F69-40C1-2701-2606-000001000000}", L"7-Zip 26.06", author), "Official MSI not recognized");
+        for (auto name : { L"7-Zip 26.06 Windows 11 Menu (MSI)", L"7-Zip Theme Manager", L"7-Zip" })
+            Require(!IsClassicProduct(L"7-Zip", name, author), "Misidentified unrelated product");
+        Require(!IsClassicProduct(L"7-Zip", L"7-Zip 26.06", L"Other") &&
+            !IsClassicProduct(L"unrelated", L"7-Zip 26.06", author) && !CanRemoveClassic({}),
+            "Unconfirmed product accepted");
+        for (DWORD code : {0ul, 1602ul, 1223ul, 3010ul, 1641ul, 1603ul})
+        {
+            err.clear();
+            Require(ClassicExitResult(code, err) == (code == 0 || code == 3010 || code == 1641) &&
+                (err.empty() == (code == 0)), "Uninstaller result lost");
+        }
+        Require(MsiVersion(L"26.6.6.12") == L"26.6.1548" && !IsWrapperDriver(MsiVersion(APP_VER_STR)),
+            "Incorrect MSI version or driver identity");
+        const std::vector<InstalledMsixInfo> healthy = { { L"test", L"26.6.6.12", L"", true } };
+        Require(ExpectedPackage(healthy, L"26.6.6.12") && ExpectedPackage({}, L"") &&
+            !ExpectedPackage({}, L"26.6.6.12") && !ExpectedPackage(healthy, L"") &&
+            !ExpectedPackage({{ L"test", L"26.6.6.12", L"", false }}, L"26.6.6.12") &&
+            !OwnsEveryPackage(healthy, L"26.6.6.11") && OwnsEveryPackage(healthy, L"26.6.6.12"),
+            "Unexpected deployment state or foreign MSI removal");
+        std::puts("PASS: classic identity, uninstall results, MSI version ownership and MSIX health");
+        err.clear();
         const std::vector<InstalledMsixInfo> newer = { { L"test", L"26.6.10.0", L"" } };
         const std::vector<InstalledMsixInfo> older = { { L"test", L"26.6.6.2", L"" } };
         Require(!CheckInstallVersions(newer, L"26.6.6.3", false, err), "Older installer must refuse downgrade");

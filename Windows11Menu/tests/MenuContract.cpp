@@ -7,6 +7,9 @@
 #include <cstdlib>
 #include <string>
 #include <stdexcept>
+#include <vector>
+#include <algorithm>
+#include <set>
 #include "../../CPP/7zip/UI/Explorer/MenuHostPolicy.h"
 
 using Microsoft::WRL::ClassicCom;
@@ -86,12 +89,14 @@ static int CheckModern(IExplorerCommand *command, const std::wstring &folder = {
   ComPtr<IExplorerCommand> child;
   int count = 0;
   bool foundFolder = false;
-  while (items->Next(1, &child, &fetched) == S_OK)
+  HRESULT result;
+  while ((result = items->Next(1, &child, &fetched)) == S_OK)
   {
+    Require(fetched == 1 && child, "Missing modern command");
     count++;
     PWSTR title = nullptr;
     Check(child->GetTitle(nullptr, &title));
-    Require(!title || (!wcsstr(title, L"CRC") && !wcsstr(title, L"SHA")),
+    Require(title && *title && wcscmp(title, L"CRC SHA") && wcscmp(title, L"SHA-256"),
         "Modern menu unexpectedly contains checksum commands");
     if (!folder.empty() && title && wcsstr(title, folder.c_str()))
     {
@@ -102,9 +107,10 @@ static int CheckModern(IExplorerCommand *command, const std::wstring &folder = {
     CoTaskMemFree(title);
     EXPCMDFLAGS flags;
     Check(child->GetFlags(&flags));
-    if (flags & ECF_HASSUBCOMMANDS) CheckModern(child.Get());
+    Require(!(flags & ECF_HASSUBCOMMANDS), "Modern menu must not contain nested submenus");
     child.Reset();
   }
+  Require(result == S_FALSE && fetched == 0, "Unexpected end of modern enumeration");
   Require(folder.empty() || foundFolder, "现代菜单的解压目录不正确");
   return count;
 }
@@ -143,7 +149,7 @@ static ComPtr<IShellItemArray> MakeSelection(const wchar_t *path)
   return selection;
 }
 
-static void VerifyClassicMenu(IContextMenu *classic, IDataObject *data, bool checkDIB,
+static void VerifyClassicMenu(IContextMenu *classic, IDataObject *data, bool checkBitmap,
     const std::wstring &folder = {}, const char *invoke = nullptr)
 {
   ComPtr<IShellExtInit> init;
@@ -154,32 +160,16 @@ static void VerifyClassicMenu(IContextMenu *classic, IDataObject *data, bool che
   Require(GetMenuItemCount(root) == 1 && Title(root, 0) == L"7-Zip",
       "Classic root must contain exactly one native 7-Zip submenu");
 
-  if (checkDIB)
+  if (checkBitmap)
   {
     MENUITEMINFOW mii = {};
     mii.cbSize = sizeof(mii);
     mii.fMask = MIIM_BITMAP | MIIM_CHECKMARKS;
     Require(GetMenuItemInfoW(root, 0, TRUE, &mii) != FALSE, "GetMenuItemInfoW failed");
-    Require(mii.hbmpItem != nullptr, "Menu icons are enabled but hbmpItem is missing");
-    {
-      DIBSECTION ds = {};
-      Require(GetObjectW(mii.hbmpItem, sizeof(ds), &ds) == sizeof(ds), "hbmpItem must be a DIBSECTION");
-      Require(ds.dsBm.bmBitsPixel == 32 && ds.dsBm.bmWidth >= 16 && ds.dsBm.bmHeight >= 16,
-          "hbmpItem must be a 32bpp >=16x16 bitmap");
-      const DWORD *px = static_cast<const DWORD *>(ds.dsBm.bmBits);
-      int opaque = 0, transparent = 0;
-      for (int i = 0; i < ds.dsBm.bmWidth * ds.dsBm.bmHeight; ++i)
-      {
-        const BYTE a = (BYTE)(px[i] >> 24);
-        const BYTE r = (BYTE)(px[i] >> 16);
-        const BYTE g = (BYTE)(px[i] >> 8);
-        const BYTE b = (BYTE)(px[i]);
-        Require(r <= a && g <= a && b <= a, "hbmpItem pixel violates premultiplied alpha");
-        if (a == 255) opaque++;
-        else if (a == 0) transparent++;
-      }
-      Require(opaque > 0 && transparent > 0, "hbmpItem alpha channel is degenerate");
-    }
+    Require(mii.hbmpUnchecked && !mii.hbmpItem, "Expected the upstream unchecked bitmap");
+    BITMAP bitmap = {};
+    Require(GetObjectW(mii.hbmpUnchecked, sizeof(bitmap), &bitmap) == sizeof(bitmap) &&
+        bitmap.bmWidth > 0 && bitmap.bmHeight > 0, "Invalid native menu bitmap");
   }
 
   HMENU zip = GetSubMenu(root, 0);
@@ -214,16 +204,22 @@ static void VerifyClassicMenu(IContextMenu *classic, IDataObject *data, bool che
   DestroyMenu(root);
 }
 
+#include "MenuSelectionContract.h"
+
 static int RunTests(int argc, wchar_t **argv)
 {
   const wchar_t *targetPath = nullptr;
   const wchar_t *inprocDllPath = nullptr;
   std::wstring folder, action;
+  const bool batch = argc == 4 && (!wcscmp(argv[1], L"--batch-modern") || !wcscmp(argv[1], L"--batch-classic"));
+  const bool bench = argc == 4 && wcscmp(argv[1], L"--bench") == 0;
+  const bool matrix = argc == 4 && wcscmp(argv[1], L"--matrix") == 0;
+  const bool operations = argc == 4 && wcscmp(argv[1], L"--operations") == 0;
   if (argc == 2)
   {
     targetPath = argv[1];
   }
-  else if (argc >= 4 && argc <= 6 && wcscmp(argv[1], L"--dll") == 0)
+  else if (batch || bench || matrix || operations || (argc >= 4 && argc <= 6 && wcscmp(argv[1], L"--dll") == 0))
   {
     inprocDllPath = argv[2];
     targetPath = argv[3];
@@ -236,7 +232,8 @@ static int RunTests(int argc, wchar_t **argv)
   }
   else
   {
-    std::fprintf(stderr, "用法: MenuContract.exe [--dll <7-zip.dll>] <目标> [目录名 [classic|here|modern]]\n");
+    std::fprintf(stderr, "用法: MenuContract.exe [--dll <7-zip.dll>] <目标> [目录名 [classic|here|modern]]\n"
+        "      MenuContract.exe --matrix|--operations <7-zip.dll> <测试目录>\n");
     return 1;
   }
 
@@ -262,6 +259,87 @@ static int RunTests(int argc, wchar_t **argv)
     getClass = reinterpret_cast<DllGetClassObjectFn>(GetProcAddress(dll, "DllGetClassObject"));
     Require(getClass != nullptr, "DllGetClassObject not found");
     std::printf("Testing explicit DLL for BOTH classic and modern menus (isolated settings)\n");
+    if (batch || bench || matrix || operations)
+    {
+      ComPtr<IClassFactory> native, explorer;
+      Check(getClass(classicId, IID_PPV_ARGS(&native)));
+      Check(getClass(modernId, IID_PPV_ARGS(&explorer)));
+      if (batch)
+      {
+        const std::wstring dir(targetPath);
+        auto files = SelectItems({dir + L"\\project.tgz", dir + L"\\plain.gz", dir + L"\\nested.zip"});
+        SetOption(L"ContextMenu", NContextMenuFlags::kExtractTo);
+        if (!wcscmp(argv[1], L"--batch-modern"))
+        {
+          ComPtr<IExplorerCommand> root, child;
+          Check(explorer->CreateInstance(nullptr, IID_PPV_ARGS(&root)));
+          Require(Refresh(root.Get(), files.Get()) == ECS_ENABLED, "Hidden mixed batch");
+          Require(Children(root.Get(), &child).size() == 1, "Unexpected batch actions");
+          Check(child->Invoke(files.Get(), nullptr));
+        }
+        else
+        {
+          ComPtr<IContextMenu> menu;
+          Check(native->CreateInstance(nullptr, IID_PPV_ARGS(&menu)));
+          auto selectionData = DataFor(files.Get());
+          MenuSnapshot snapshot(menu.Get(), selectionData.Get());
+          Require(snapshot.verbs.count("SevenZipExtractTo"), "Missing batch extraction");
+          CMINVOKECOMMANDINFO info = {};
+          info.cbSize = sizeof(info);
+          info.nShow = SW_SHOWNORMAL;
+          info.lpVerb = "SevenZipExtractTo";
+          Check(menu->InvokeCommand(&info));
+        }
+      }
+      else if (bench)
+      {
+        Names paths;
+        LARGE_INTEGER freq;
+        QueryPerformanceFrequency(&freq);
+        for (unsigned count : {1u, 100u, 1000u})
+        {
+          while (paths.size() < count)
+            paths.push_back(std::wstring(targetPath) + L"\\" + std::to_wstring(paths.size()) + L".zip");
+          auto selectionBench = SelectItems(paths);
+          ComPtr<IExplorerCommand> handler;
+          Check(explorer->CreateInstance(nullptr, IID_PPV_ARGS(&handler)));
+          for (int run = 0; run < 8; ++run)
+          {
+            LARGE_INTEGER a, b, c, d;
+            EXPCMDSTATE state;
+            QueryPerformanceCounter(&a);
+            Require(handler->GetState(selectionBench.Get(), FALSE, &state) == E_PENDING, "fast state");
+            QueryPerformanceCounter(&b);
+            Check(handler->GetState(selectionBench.Get(), TRUE, &state));
+            Require(state == ECS_ENABLED, "slow state");
+            QueryPerformanceCounter(&c);
+            ComPtr<IEnumExplorerCommand> items;
+            Check(handler->EnumSubCommands(&items));
+            ComPtr<IExplorerCommand> child;
+            Require(items->Next(1, &child, nullptr) == S_OK, "empty menu");
+            QueryPerformanceCounter(&d);
+            const double ms = 1000.0 / static_cast<double>(freq.QuadPart);
+            if (run) std::printf("BENCH %u %.5f %.5f %.5f\n", count, (b.QuadPart-a.QuadPart)*ms,
+                (c.QuadPart-b.QuadPart)*ms, (d.QuadPart-c.QuadPart)*ms);
+          }
+        }
+      }
+      else if (matrix)
+      {
+        CLSID original;
+        Check(CLSIDFromString(L"{23170F69-40C1-278A-1000-000100020000}", &original));
+        ComPtr<IClassFactory> legacy;
+        ComPtr<IContextMenu> originalMenu;
+        ComPtr<IExplorerCommand> originalCommand;
+        Check(getClass(original, IID_PPV_ARGS(&legacy)));
+        Check(legacy->CreateInstance(nullptr, IID_PPV_ARGS(&originalMenu)));
+        Check(originalMenu.As(&originalCommand));
+        CheckSelectionContract(native.Get(), explorer.Get(), originalMenu.Get(), targetPath);
+      }
+      else
+        InvokeFileOperations(native.Get(), explorer.Get(), targetPath);
+      return 0;
+    }
   } else {
     std::printf("Testing registered package; existing menu settings must enable cascading/CRC and Auto host mode\n");
   }
@@ -276,7 +354,11 @@ static int RunTests(int argc, wchar_t **argv)
     ComPtr<IObjectWithSite> ows;
     Check(classic.As(&ows));
     Require(ows->GetSite(IID_IUnknown, nullptr) == E_POINTER, "In-proc GetSite(nullptr) must return E_POINTER");
-    VerifyClassicMenu(classic.Get(), data.Get(), true, folder,
+    const std::wstring path(targetPath);
+    const size_t start = path.find_last_of(L'\\') + 1;
+    const std::wstring nativeFolder = folder.empty() ? folder :
+        path.substr(start, path.find_last_of(L'.') - start) + L"\\";
+    VerifyClassicMenu(classic.Get(), data.Get(), true, nativeFolder,
         action == L"classic" ? "SevenZipExtractTo" : action == L"here" ? "SevenZipExtractHere" : nullptr);
   }
   else

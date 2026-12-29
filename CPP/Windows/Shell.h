@@ -88,6 +88,7 @@ public:
 
 struct CFileAttribs
 {
+  unsigned NumItems;
   int FirstDirIndex;
   // DWORD Sum;
   // DWORD Product;
@@ -101,6 +102,7 @@ struct CFileAttribs
 
   void Clear()
   {
+    NumItems = 0;
     FirstDirIndex = -1;
     // Sum = 0;
     // Product = 0;

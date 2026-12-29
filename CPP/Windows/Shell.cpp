@@ -397,6 +397,7 @@ HRESULT DataObject_GetData_FILE_ATTRS(IDataObject *dataObject, CFileAttribs &att
   if ((blockSize - (sizeof(MYWIN_FILE_ATTRIBUTES_ARRAY) - sizeof(DWORD)))
       / sizeof(DWORD) != numFiles)
     return E_INVALIDARG;
+  attribs.NumItems = numFiles;
   // attribs.Sum = faa->dwSumFileAttributes;
   // attribs.Product = faa->dwProductFileAttributes;
   // attribs.Vals.SetFromArray(faa->rgdwFileAttributes, numFiles);

@@ -33,6 +33,7 @@ if (!$SkipSetup) {
     $wix = (Get-Command $WixPath -CommandType Application -ErrorAction Stop).Source
 }
 $repo = Split-Path $PSScriptRoot -Parent
+Assert-NativeMenu $repo
 $buildInputs = @(Get-BuildInputs $repo)
 $sourceIdentity = Get-BuildSourceIdentity -Repo $repo -Inputs $buildInputs
 $upstreamVersion = Get-UpstreamVersion $repo
@@ -176,6 +177,7 @@ try {
     [void][IO.Directory]::CreateDirectory($setupStage)
     [void][IO.Directory]::CreateDirectory($out)
     Copy-BuildInputSnapshot -Repo $repo -Destination $source -Inputs $buildInputs
+    Assert-NativeMenu $source
     $guiSource = Join-Path $source 'CPP\7zip\UI\GUI'
     Push-Location $guiSource
     try {
@@ -321,11 +323,10 @@ try {
             (Join-Path $setupSource 'Setup.cpp') `
             $resPath `
             /link /SUBSYSTEM:WINDOWS /ENTRY:wWinMainCRTStartup `
-            user32.lib shell32.lib comctl32.lib advapi32.lib crypt32.lib wintrust.lib ole32.lib runtimeobject.lib shlwapi.lib version.lib
+            user32.lib shell32.lib comctl32.lib advapi32.lib crypt32.lib wintrust.lib ole32.lib runtimeobject.lib shlwapi.lib version.lib msi.lib
         if ($LASTEXITCODE) { throw 'Setup executable compilation failed' }
 
         Invoke-CodeSign -FilePath $setupExe -Thumbprint $cert.Thumbprint -PfxFile $PfxPath -PfxSecret $PfxPassword
-        $null = Assert-ReleaseBundle -Directory $out -RequireTimestamp ([bool]$RequireTimestamp)
         Write-Output "Built and signed $setupExe ($verStr)"
 
         $msi = Join-Path $out '7-Zip-Menu-x64.msi'
@@ -339,7 +340,9 @@ try {
         & $wix build -arch x64 -pdbtype none -d "SetupExe=$setupExe" -d "UpstreamVersion=$upstreamVersion" `
             -d "InstallerVersion=$msiVersion" -out $msi $msiSource
         if ($LASTEXITCODE) { throw 'MSI packaging failed' }
-        Write-Output "Built $msi ($upstreamVersion)"
+        Invoke-CodeSign -FilePath $msi -Thumbprint $cert.Thumbprint -PfxFile $PfxPath -PfxSecret $PfxPassword
+        $null = Assert-ReleaseBundle -Directory $out -RequireTimestamp ([bool]$RequireTimestamp)
+        Write-Output "Built and signed $msi ($upstreamVersion)"
     }
 
     # 发布时会核对源码 ZIP 和包内运行库是否仍与本次构建一致。

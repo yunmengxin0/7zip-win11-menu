@@ -25,6 +25,12 @@ Assert-BundleSignature -Path $package -Thumbprint $cert.Thumbprint -RequireTimes
 if ($signature.SignerCertificate.Thumbprint -ne $cert.Thumbprint -or $cert.Subject -ne $Publisher) {
     throw 'The package and the local signing certificate do not match.'
 }
+$installer = New-Object -ComObject WindowsInstaller.Installer
+foreach ($product in $installer.RelatedProducts('{8E845666-D44C-4A3C-9F37-E4C8308D2B12}')) {
+    if ($installer.ProductState($product) -eq 5) {
+        throw 'MSI manages this installation. Use the MSI to repair, upgrade or uninstall.'
+    }
+}
 $installed = @(Get-AppxPackage -Name $identity.Name -ErrorAction Stop | Where-Object Publisher -eq $Publisher)
 foreach ($existing in $installed) {
     if ([version]$existing.Version -gt $identity.Version -and !$AllowDowngrade) {
@@ -40,14 +46,9 @@ foreach ($keyPath in @(
     'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*'
 )) {
     Get-ItemProperty -Path $keyPath -ErrorAction SilentlyContinue | Where-Object {
-        ($_.PSChildName -eq '7-Zip' -or ($_.DisplayName -like '7-Zip*' -and $_.DisplayName -notlike '7-Zip Windows 11 Menu*'))
+        Test-ClassicProduct $_
     } | ForEach-Object {
         $classicFound += $_.DisplayName
-    }
-}
-if ($classicFound.Count -eq 0) {
-    foreach ($exe in "$env:ProgramFiles\7-Zip\7zFM.exe", "${env:ProgramFiles(x86)}\7-Zip\7zFM.exe") {
-        if (Test-Path -LiteralPath $exe) { $classicFound += $exe }
     }
 }
 if ($classicFound.Count -gt 0) {
@@ -63,4 +64,8 @@ if ((Get-AuthenticodeSignature -LiteralPath $package).Status -ne 'Valid') {
     throw 'Windows could not verify the MSIX signature.'
 }
 Add-AppxPackage -Path $package -ForceUpdateFromAnyVersion:$AllowDowngrade -ErrorAction Stop
-Get-AppxPackage -Name Local.SevenZip.ExplorerMenu | Select-Object Name,Version,Status
+$actual = @(Get-AppxPackage -Name $identity.Name -ErrorAction Stop | Where-Object Publisher -eq $Publisher)
+if ($actual.Count -ne 1 -or [version]$actual[0].Version -ne $identity.Version -or $actual[0].Status -ne 'Ok') {
+    throw 'Deployment did not produce a single healthy package at the requested version.'
+}
+$actual | Select-Object Name,Version,Status

@@ -5,6 +5,14 @@
 
 #include "../../../Common/MyString.h"
 
+inline unsigned SkipTarDots(const UStringVector &parts)
+{
+  unsigned i = 0;
+  while (i < parts.Size() && parts[i] == L".")
+    ++i;
+  return i;
+}
+
 // 菜单和解压程序共用同一组后缀。普通单层压缩文件不能按 TAR 解包。
 inline const char *GetCompoundTarName(const UString &path, UString &base)
 {
@@ -14,7 +22,10 @@ inline const char *GetCompoundTarName(const UString &path, UString &base)
     { ".tar.xz",   "xz"    }, { ".txz",  "xz"    },
     { ".tar.bz2",  "bzip2" }, { ".tbz2", "bzip2" },
     { ".tar.zst",  "zstd"  }, { ".tzst", "zstd"  },
-    { ".tar.lzma", "lzma"  }
+    { ".tar.lzma", "lzma"  },
+    { ".tbz",      "bzip2" }, { ".tb2",  "bzip2" },
+    { ".tlz",      "lzma"  }, { ".tar.gzip", "gzip" },
+    { ".tar.bzip2", "bzip2" }, { ".tar.zstd", "zstd" }
   };
   const unsigned start = (unsigned)(path.ReverseFind_PathSepar() + 1);
   for (unsigned i = 0; i < Z7_ARRAY_SIZE(formats); ++i)

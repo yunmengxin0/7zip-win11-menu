@@ -19,7 +19,6 @@
 #include "../../PropID.h"
 
 #include "../Common/ArchiveName.h"
-#include "../Common/CompoundTar.h"
 #include "../Common/CompressCall.h"
 #include "../Common/ExtractingFilePath.h"
 #include "../Common/ZipRegistry.h"
@@ -29,7 +28,6 @@
 #include "../FileManager/PropertyName.h"
 
 #include "ContextMenu.h"
-#include "MenuHostPolicy.h"
 #include "ContextMenuFlags.h"
 #include "MyMessages.h"
 
@@ -171,7 +169,8 @@ CZipContextMenu::CZipContextMenu():
    _bitmap(NULL),
    _writeZone((UInt32)(Int32)-1),
    IsSeparator(false),
-   IsRoot(true)
+   IsRoot(true),
+   CurrentSubCommand(0)
 {
   ODS("== CZipContextMenu()");
   InterlockedIncrement(&g_DllRefCount);
@@ -183,19 +182,6 @@ CZipContextMenu::~CZipContextMenu()
   if (_bitmap)
     DeleteObject(_bitmap);
   InterlockedDecrement(&g_DllRefCount);
-}
-
-Z7_COMWF_B CZipContextMenu::SetSite(IUnknown *site)
-{
-  _site = site;
-  return S_OK;
-}
-Z7_COMWF_B CZipContextMenu::GetSite(REFIID iid, void **site)
-{
-  if (!site)
-    return E_POINTER;
-  *site = NULL;
-  return _site ? _site->QueryInterface(iid, site) : E_FAIL;
 }
 
 // IShellExtInit
@@ -389,104 +375,24 @@ RESOLUTION
   pop-up menu  item in the wID member of the MENUITEMINFO structure.
 */
 
-static HBITMAP CreateMenuIconBitmap()
-{
-  int cx = ::GetSystemMetrics(SM_CXSMICON);
-  int cy = ::GetSystemMetrics(SM_CYSMICON);
-  if (cx < 16) cx = 16;
-  if (cy < 16) cy = 16;
-
-  HICON hIcon = (HICON)::LoadImageW(g_hInstance, L"IDI_ICON", IMAGE_ICON, cx, cy, LR_DEFAULTCOLOR);
-  if (!hIcon)
-    return NULL;
-
-  BITMAPINFO bmi;
-  memset(&bmi, 0, sizeof(bmi));
-  bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-  bmi.bmiHeader.biWidth = cx;
-  bmi.bmiHeader.biHeight = -cy; // top-down
-  bmi.bmiHeader.biPlanes = 1;
-  bmi.bmiHeader.biBitCount = 32;
-  bmi.bmiHeader.biCompression = BI_RGB;
-
-  DWORD *bitsBlack = NULL;
-  DWORD *bitsWhite = NULL;
-  HBITMAP hbmBlack = ::CreateDIBSection(NULL, &bmi, DIB_RGB_COLORS, (void **)&bitsBlack, NULL, 0);
-  HBITMAP hbmWhite = ::CreateDIBSection(NULL, &bmi, DIB_RGB_COLORS, (void **)&bitsWhite, NULL, 0);
-  HDC hdcBlack = ::CreateCompatibleDC(NULL);
-  HDC hdcWhite = ::CreateCompatibleDC(NULL);
-
-  if (!hbmBlack || !hbmWhite || !bitsBlack || !bitsWhite || !hdcBlack || !hdcWhite)
-  {
-    if (hdcBlack) ::DeleteDC(hdcBlack);
-    if (hdcWhite) ::DeleteDC(hdcWhite);
-    if (hbmBlack) ::DeleteObject(hbmBlack);
-    if (hbmWhite) ::DeleteObject(hbmWhite);
-    ::DestroyIcon(hIcon);
-    return NULL;
-  }
-
-  const size_t pixelCount = (size_t)cx * (size_t)cy;
-  memset(bitsBlack, 0x00, pixelCount * sizeof(DWORD));
-  for (size_t i = 0; i < pixelCount; i++)
-    bitsWhite[i] = 0x00FFFFFF;
-
-  HGDIOBJ oldBlack = ::SelectObject(hdcBlack, hbmBlack);
-  HGDIOBJ oldWhite = ::SelectObject(hdcWhite, hbmWhite);
-  ::DrawIconEx(hdcBlack, 0, 0, hIcon, cx, cy, 0, NULL, DI_NORMAL);
-  ::DrawIconEx(hdcWhite, 0, 0, hIcon, cx, cy, 0, NULL, DI_NORMAL);
-  ::GdiFlush();
-
-  // Recover exact premultiplied alpha from black/white background difference,
-  // which works cleanly for both AND-mask indexed icons (FM.ico) and 32bpp icons.
-  for (size_t i = 0; i < pixelCount; i++)
-  {
-    const DWORD pb = bitsBlack[i];
-    const DWORD pw = bitsWhite[i];
-    int rb = (int)((pb >> 16) & 0xFF);
-    int gb = (int)((pb >> 8) & 0xFF);
-    int bb = (int)(pb & 0xFF);
-    const int rw = (int)((pw >> 16) & 0xFF);
-    const int gw = (int)((pw >> 8) & 0xFF);
-    const int bw = (int)(pw & 0xFF);
-
-    const int diff = ((rw - rb) + (gw - gb) + (bw - bb)) / 3;
-    int a = 255 - diff;
-    if (a < 0) a = 0;
-    if (a > 255) a = 255;
-    if (rb > a) rb = a;
-    if (gb > a) gb = a;
-    if (bb > a) bb = a;
-    bitsBlack[i] = ((DWORD)a << 24) | ((DWORD)rb << 16) | ((DWORD)gb << 8) | (DWORD)bb;
-  }
-
-  ::SelectObject(hdcBlack, oldBlack);
-  ::SelectObject(hdcWhite, oldWhite);
-  ::DeleteDC(hdcBlack);
-  ::DeleteDC(hdcWhite);
-  ::DeleteObject(hbmWhite);
-  ::DestroyIcon(hIcon);
-  return hbmBlack;
-}
-
 static void MyInsertMenu(CMenu &menu, unsigned pos, UINT id, const UString &s, HBITMAP bitmap)
 {
   if (!menu)
     return;
-  MENUITEMINFOW mii;
-  memset(&mii, 0, sizeof(mii));
-  mii.cbSize = sizeof(mii);
-  mii.fMask = MIIM_FTYPE | MIIM_STRING | MIIM_ID;
-  mii.fType = MFT_STRING;
-  mii.wID = id;
-  mii.dwTypeData = (LPWSTR)(LPCWSTR)s;
+  CMenuItem mi;
+  mi.fType = MFT_STRING;
+  mi.fMask = MIIM_TYPE | MIIM_ID;
   if (bitmap)
-  {
-    mii.fMask |= MIIM_BITMAP;
-    mii.hbmpItem = bitmap;
-  }
-  if (!::InsertMenuItemW((HMENU)menu, pos, TRUE, &mii))
+    mi.fMask |= MIIM_CHECKMARKS;
+  mi.wID = id;
+  mi.StringValue = s;
+  mi.hbmpUnchecked = bitmap;
+  // mi.hbmpChecked = bitmap; // do we need hbmpChecked ???
+  if (!menu.InsertItem(pos, true, mi))
     throw 20190816;
+
+  // SetMenuItemBitmaps also works
+  // ::SetMenuItemBitmaps(menu, pos, MF_BYPOSITION, bitmap, NULL);
 }
 
 
@@ -506,20 +412,17 @@ static void MyAddSubMenu(
   if (!menu)
     return;
 
-  MENUITEMINFOW mii;
-  memset(&mii, 0, sizeof(mii));
-  mii.cbSize = sizeof(mii);
-  mii.fMask = MIIM_SUBMENU | MIIM_FTYPE | MIIM_STRING | MIIM_ID;
-  mii.fType = MFT_STRING;
-  mii.wID = id;
-  mii.hSubMenu = hSubMenu;
-  mii.dwTypeData = (LPWSTR)(LPCWSTR)s;
+  CMenuItem mi;
+  mi.fType = MFT_STRING;
+  mi.fMask = MIIM_SUBMENU | MIIM_TYPE | MIIM_ID;
   if (bitmap)
-  {
-    mii.fMask |= MIIM_BITMAP;
-    mii.hbmpItem = bitmap;
-  }
-  if (!::InsertMenuItemW((HMENU)menu, pos, TRUE, &mii))
+    mi.fMask |= MIIM_CHECKMARKS;
+  mi.wID = id;
+  mi.hSubMenu = hSubMenu;
+  mi.hbmpUnchecked = bitmap;
+  
+  mi.StringValue = s;
+  if (!menu.InsertItem(pos, true, mi))
     throw 20190817;
 }
 
@@ -544,10 +447,6 @@ static bool IsItArcExt(const UString &ext)
 UString GetSubFolderNameForExtract(const UString &arcName);
 UString GetSubFolderNameForExtract(const UString &arcName)
 {
-  UString tarName;
-  if (GetCompoundTarName(arcName, tarName))
-    return Get_Correct_FsFile_Name(tarName);
-
   int dotPos = arcName.ReverseFind_Dot();
   if (dotPos < 0)
     return Get_Correct_FsFile_Name(arcName) + L'~';
@@ -738,15 +637,11 @@ Z7_COMWF_B CZipContextMenu::QueryContextMenu(HMENU hMenu, UINT indexMenu,
   _writeZone = ci.WriteZone;
 
   HBITMAP bitmap = NULL;
-  if (ci.MenuIcons.Val && hMenu)
+  if (ci.MenuIcons.Val)
   {
     ODS("### 45")
     if (!_bitmap)
-    {
-      _bitmap = CreateMenuIconBitmap();
-      if (!_bitmap)
-        _bitmap = ::LoadBitmap(g_hInstance, MAKEINTRESOURCE(IDB_MENU_LOGO));
-    }
+      _bitmap = ::LoadBitmap(g_hInstance, MAKEINTRESOURCE(IDB_MENU_LOGO));
     bitmap = _bitmap;
   }
 
@@ -1667,47 +1562,15 @@ static HRESULT LoadPaths(IShellItemArray *psiItemArray, UStringVector &paths)
 }
 
 
-static bool AreStringVectorsEqual(const UStringVector &a, const UStringVector &b)
-{
-  if (a.Size() != b.Size())
-    return false;
-  for (unsigned i = 0; i < a.Size(); i++)
-    if (a[i] != b[i])
-      return false;
-  return true;
-}
-
 void CZipExplorerCommand::LoadItems(IShellItemArray *psiItemArray)
 {
-  UStringVector paths;
-  if (LoadPaths(psiItemArray, paths) != S_OK)
-  {
-    SubCommands.Clear();
-    _fileNames.Clear();
-    return;
-  }
-  if (paths.IsEmpty())
-  {
-    SubCommands.Clear();
-    _fileNames.Clear();
-    return;
-  }
-  if (!SubCommands.IsEmpty() && AreStringVectorsEqual(paths, _fileNames))
-  {
-    return;
-  }
-
   SubCommands.Clear();
-  _isMenuForFM = false;
-  _attribs.Clear();
-  _fileNames = paths;
-  for (unsigned i = 0; i < _fileNames.Size(); i++)
+  _fileNames.Clear();
   {
-    if (NFind::DoesDirExist(us2fs(_fileNames[i])))
-    {
-      _attribs.FirstDirIndex = (int)i;
-      break;
-    }
+    UStringVector paths;
+    if (LoadPaths(psiItemArray, paths) != S_OK)
+      return;
+    _fileNames = paths;
   }
   const HRESULT res = QueryContextMenu(
       NULL, // hMenu,
@@ -1719,18 +1582,15 @@ void CZipExplorerCommand::LoadItems(IShellItemArray *psiItemArray)
   if (FAILED(res))
     return /* res */;
 
+  CZipExplorerCommand *crcHandler = NULL;
   CZipExplorerCommand *openHandler = NULL;
 
+  bool useCascadedCrc = true; // false;
   bool useCascadedOpen = true; // false;
 
   for (unsigned i = 0; i < _commandMap.Size(); i++)
   {
     const CCommandMapItem &cmi = _commandMap[i];
-
-    // Omit checksum commands from the Windows 11 menu.
-    if (cmi.CtxCommandType == CtxCommandType_CrcRoot ||
-        cmi.CtxCommandType == CtxCommandType_CrcChild)
-      continue;
 
     if (cmi.IsPopup)
       if (!cmi.IsSubMenu())
@@ -1740,14 +1600,15 @@ void CZipExplorerCommand::LoadItems(IShellItemArray *psiItemArray)
       
     CZipContextMenu *shellExt = new CZipContextMenu();
     shellExt->IsRoot = false;
-    shellExt->_attribs = _attribs;
-    shellExt->_fileNames_WereReduced = _fileNames_WereReduced;
-    shellExt->_elimDup = _elimDup;
-    shellExt->_writeZone = _writeZone;
+
+    if (cmi.CtxCommandType == CtxCommandType_CrcRoot && !useCascadedCrc)
+      shellExt->IsSeparator = true;
 
     {
       CZipExplorerCommand *handler = this;
-      if (cmi.CtxCommandType == CtxCommandType_OpenChild && openHandler)
+      if (cmi.CtxCommandType == CtxCommandType_CrcChild && crcHandler)
+        handler = crcHandler;
+      else if (cmi.CtxCommandType == CtxCommandType_OpenChild && openHandler)
         handler = openHandler;
       handler->SubCommands.AddNew() = shellExt;
     }
@@ -1756,6 +1617,8 @@ void CZipExplorerCommand::LoadItems(IShellItemArray *psiItemArray)
 
     ODS_U(cmi.UserString)
 
+    if (cmi.CtxCommandType == CtxCommandType_CrcRoot && useCascadedCrc)
+      crcHandler = shellExt;
     if (cmi.CtxCommandType == CtxCommandType_OpenRoot && useCascadedOpen)
     {
       // ODS("cmi.CtxCommandType == CtxCommandType_OpenRoot");
@@ -1778,8 +1641,7 @@ Z7_COMWF_B CZipExplorerCommand::GetTitle(IShellItemArray *psiItemArray, LPWSTR *
   UString name;
   if (IsRoot)
   {
-    if (psiItemArray)
-      LoadItems(psiItemArray);
+    LoadItems(psiItemArray);
     name = "7-Zip"; //  "New"
   }
   else
@@ -1834,41 +1696,10 @@ Z7_COMWF_B CZipExplorerCommand::GetCanonicalName(GUID *pguidCommandName)
 }
 
 
-Z7_COMWF_B CZipExplorerCommand::GetState(IShellItemArray *psiItemArray, BOOL fOkToBeSlow, EXPCMDSTATE *pCmdState)
+Z7_COMWF_B CZipExplorerCommand::GetState(IShellItemArray * /* psiItemArray */, BOOL /* fOkToBeSlow */, EXPCMDSTATE *pCmdState)
 {
   // COM_TRY_BEGIN
   ODS("- GetState()")
-  if (!pCmdState)
-    return E_POINTER;
-  // IOleWindow is an observed Explorer host distinction, not an API guarantee.
-  // Keep explicit recovery modes for hosts/Windows builds with different sites.
-  const DWORD hostMode = IsRoot ? SevenZipMenu::ReadHostMode() : SevenZipMenu::ShowModern;
-  CMyComPtr<IOleWindow> classicHost;
-  if (hostMode == SevenZipMenu::ClassicOnly ||
-      (hostMode == SevenZipMenu::Auto && _site
-      && SUCCEEDED(_site->QueryInterface(IID_PPV_ARGS(&classicHost)))))
-  {
-    *pCmdState = ECS_HIDDEN;
-    return S_OK;
-  }
-  if (IsRoot && psiItemArray)
-  {
-    UStringVector paths;
-    if (LoadPaths(psiItemArray, paths) != S_OK || paths.IsEmpty())
-    {
-      *pCmdState = ECS_HIDDEN;
-      return S_OK;
-    }
-    if (fOkToBeSlow)
-    {
-      LoadItems(psiItemArray);
-      if (SubCommands.IsEmpty())
-      {
-        *pCmdState = ECS_HIDDEN;
-        return S_OK;
-      }
-    }
-  }
   *pCmdState = ECS_ENABLED;
   return S_OK;
   // COM_TRY_END
@@ -1888,8 +1719,6 @@ Z7_COMWF_B CZipExplorerCommand::Invoke(IShellItemArray *psiItemArray, IBindCtx *
   _fileNames.Clear();
   UStringVector paths;
   RINOK(LoadPaths(psiItemArray, paths))
-  if (paths.IsEmpty())
-    return E_INVALIDARG;
   _fileNames = paths;
   return InvokeCommandCommon(_commandMap_Cur[0]);
 
@@ -1924,95 +1753,85 @@ Z7_COMWF_B CZipExplorerCommand::GetFlags(EXPCMDFLAGS *pFlags)
 }
 
 
-class CZipCommandEnumerator Z7_final:
-  public IEnumExplorerCommand,
-  public CMyUnknownImp
-{
-  Z7_COM_UNKNOWN_IMP_SPEC_MT2(IEnumExplorerCommand,
-      Z7_COM_QI_ENTRY(IEnumExplorerCommand))
-
-  CObjectVector< CMyComPtr<IExplorerCommand> > _commands;
-  unsigned _position;
-
-  CZipCommandEnumerator(const CObjectVector< CMyComPtr<IExplorerCommand> > &commands,
-      unsigned position): _position(position)
-  {
-    _commands = commands;
-    InterlockedIncrement(&g_DllRefCount);
-  }
-
-  ~CZipCommandEnumerator()
-  {
-    _commands.Clear();
-    InterlockedDecrement(&g_DllRefCount);
-  }
-
-  STDMETHOD (Next)(ULONG count, IExplorerCommand **commands, ULONG *fetched) Z7_override
-  {
-    if (fetched)
-      *fetched = 0;
-    if (!commands || (!fetched && count != 1))
-      return E_POINTER;
-    const ULONG available = _commands.Size() - _position;
-    const ULONG size = count < available ? count : available;
-    for (ULONG i = 0; i < size; i++)
-    {
-      commands[i] = _commands[_position++];
-      commands[i]->AddRef();
-    }
-    for (ULONG i = size; i < count; i++)
-      commands[i] = NULL;
-    if (fetched)
-      *fetched = size;
-    return size == count ? S_OK : S_FALSE;
-  }
-
-  STDMETHOD (Skip)(ULONG count) Z7_override
-  {
-    const ULONG available = _commands.Size() - _position;
-    const ULONG size = count < available ? count : available;
-    _position += (unsigned)size;
-    return size == count ? S_OK : S_FALSE;
-  }
-
-  STDMETHOD (Reset)() Z7_override
-  {
-    _position = 0;
-    return S_OK;
-  }
-
-  STDMETHOD (Clone)(IEnumExplorerCommand **enumerator) Z7_override
-  {
-    return Create(_commands, _position, enumerator);
-  }
-
-public:
-  static HRESULT Create(const CObjectVector< CMyComPtr<IExplorerCommand> > &commands,
-      unsigned position, IEnumExplorerCommand **enumerator)
-  {
-    if (!enumerator)
-      return E_POINTER;
-    *enumerator = NULL;
-    COM_TRY_BEGIN
-    CZipCommandEnumerator *object = new CZipCommandEnumerator(commands, position);
-    object->AddRef();
-    *enumerator = object;
-    return S_OK;
-    COM_TRY_END
-  }
-};
-
-
 Z7_COMWF_B CZipExplorerCommand::EnumSubCommands(IEnumExplorerCommand **ppEnum)
 {
   ODS("- EnumSubCommands()")
-  if (!ppEnum)
-    return E_POINTER;
+  // COM_TRY_BEGIN
   *ppEnum = NULL;
 
-  const bool isSubMenu = !_commandMap_Cur.IsEmpty() && _commandMap_Cur[0].IsSubMenu();
-  if (!isSubMenu && (!IsRoot || SubCommands.IsEmpty()))
-    return E_NOTIMPL;
+  if (!_commandMap_Cur.IsEmpty() && _commandMap_Cur[0].IsSubMenu())
+  {
+  }
+  else
+  {
+    if (!IsRoot)
+      return E_NOTIMPL;
+    if (SubCommands.IsEmpty())
+    {
+      return E_NOTIMPL;
+    }
+  }
+ 
+  // shellExt->
+  return QueryInterface(IID_IEnumExplorerCommand, (void **)ppEnum);
 
-  return CZipCommandEnumerator::Create(SubCommands, 0, ppEnum);
+  // return S_OK;
+  // COM_TRY_END
+}
+
+
+Z7_COMWF_B CZipContextMenu::Next(ULONG celt, IExplorerCommand **pUICommand, ULONG *pceltFetched)
+{
+  ODS("CZipContextMenu::Next()")
+  ODS_(Print_Number(celt, "celt"))
+  ODS_(Print_Number(CurrentSubCommand, "CurrentSubCommand"))
+  ODS_(Print_Number(SubCommands.Size(), "SubCommands.Size()"))
+  
+  COM_TRY_BEGIN
+  ULONG fetched = 0;
+
+  ULONG i;
+  for (i = 0; i < celt; i++)
+  {
+    pUICommand[i] = NULL;
+  }
+  
+  for (i = 0; i < celt && CurrentSubCommand < SubCommands.Size(); i++)
+  {
+    pUICommand[i] = SubCommands[CurrentSubCommand++];
+    pUICommand[i]->AddRef();
+    fetched++;
+  }
+  
+  if (pceltFetched)
+    *pceltFetched = fetched;
+
+  ODS(fetched == celt ? " === OK === " : "=== ERROR ===")
+
+  // we return S_FALSE for (fetched == 0)
+  return (fetched == celt) ? S_OK : S_FALSE;
+  COM_TRY_END
+}
+
+
+Z7_COMWF_B CZipContextMenu::Skip(ULONG /* celt */)
+{
+  ODS("CZipContextMenu::Skip()")
+  return E_NOTIMPL;
+}
+
+
+Z7_COMWF_B CZipContextMenu::Reset(void)
+{
+  ODS("CZipContextMenu::Reset()")
+  CurrentSubCommand = 0;
+  return S_OK;
+}
+
+
+Z7_COMWF_B CZipContextMenu::Clone(IEnumExplorerCommand **ppenum)
+{
+  ODS("CZipContextMenu::Clone()")
+  *ppenum = NULL;
+  return E_NOTIMPL;
 }

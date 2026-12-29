@@ -1,4 +1,9 @@
 # Keep the source archive's original line endings in every checkout.
 * -text
 *.cpp whitespace=cr-at-eol
+CPP/7zip/UI/Common/OpenArchive.h whitespace=cr-at-eol
+CPP/7zip/UI/Explorer/*.h whitespace=cr-at-eol
+CPP/7zip/UI/Explorer/makefile whitespace=cr-at-eol
 CPP/7zip/UI/GUI/makefile whitespace=cr-at-eol
+CPP/Windows/Shell.h whitespace=cr-at-eol
+Windows11Menu/tests/MenuSelectionContract.h whitespace=cr-at-eol

@@ -1,7 +1,7 @@
 PROG = 7-zip.dll
 DEF_FILE = Explorer.def
 CFLAGS = $(CFLAGS) \
-  -DZ7_LANG \
+  -D_WIN32_WINNT=0x0601 -DZ7_LANG \
 
 !IFDEF UNDER_CE
 LIBS = $(LIBS) Commctrl.lib
@@ -12,6 +12,8 @@ LIBS = $(LIBS) htmlhelp.lib comdlg32.lib Mpr.lib Gdi32.lib
 EXPLORER_OBJS = \
   $O\DllExportsExplorer.obj \
   $O\ContextMenu.obj \
+  $O\ExplorerCommand.obj \
+  $O\MenuCommands.obj \
   $O\MyMessages.obj \
 
 COMMON_OBJS = \

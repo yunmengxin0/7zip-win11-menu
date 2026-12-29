@@ -1,10 +1,11 @@
-﻿param([string]$OldSetup)
+﻿param([string]$OldSetup, [string]$Dist)
 $ErrorActionPreference = 'Stop'
 $project = Split-Path $PSScriptRoot -Parent
 . (Join-Path $project 'PackageValidation.ps1')
 . (Join-Path $project 'SourceProvenance.ps1')
 . (Join-Path $project 'ReleasePublication.ps1')
-$dist = Join-Path $project 'dist'
+if (!$Dist) { $Dist = Join-Path $project 'dist' }
+$Dist = (Get-Item -LiteralPath $Dist).FullName
 $temp = Join-Path ([IO.Path]::GetTempPath()) ('SevenZip-release-test-' + [guid]::NewGuid())
 [void][IO.Directory]::CreateDirectory($temp)
 $testCert = $null
@@ -18,6 +19,73 @@ function Expect-Rejection([scriptblock]$Action, [string]$Pattern) {
     throw "Validation incorrectly accepted $Pattern"
 }
 try {
+    $pin = Join-Path $temp 'pin'
+    [void][IO.Directory]::CreateDirectory((Join-Path $pin 'CPP\7zip\UI\Explorer'))
+    [IO.File]::WriteAllText((Join-Path $pin 'CPP\7zip\UI\Explorer\ContextMenu.cpp'), 'changed')
+    [IO.File]::WriteAllText((Join-Path $pin 'CPP\7zip\UI\Explorer\ContextMenu.h'), 'changed')
+    Expect-Rejection { Assert-NativeMenu $pin } 'Native menu differs'
+    $fixtureEntry = @{ Publisher = 'Igor Pavlov'; PSChildName = '7-Zip'; InstallLocation = $temp; DisplayName = '7-Zip 26.06 (x64)' }
+    if (Test-ClassicProduct $fixtureEntry) { throw 'Missing classic application was detected.' }
+    [IO.File]::WriteAllText((Join-Path $temp '7zFM.exe'), 'fixture')
+    if (!(Test-ClassicProduct $fixtureEntry)) { throw 'Original EXE was not detected.' }
+    foreach ($name in '7-Zip Theme Manager','7-Zip 26.06 Windows 11 Menu (MSI)') {
+        $fixtureEntry.DisplayName = $name
+        if (Test-ClassicProduct $fixtureEntry) { throw "Misidentified $name" }
+    }
+    $fixtureEntry.PSChildName = '{23170F69-40C1-2702-2606-000001000000}'
+    $fixtureEntry.DisplayName = '7-Zip 26.06 (x64 edition)'
+    if (!(Test-ClassicProduct $fixtureEntry)) { throw 'Original MSI was not detected.' }
+    $wix = [xml](Get-Content -LiteralPath (Join-Path $project 'Setup\MenuInstaller.wxs') -Raw)
+    $actions = $wix.Wix.Package.InstallExecuteSequence.Custom
+    if (($actions | Where-Object Action -eq 'InstallMenuAppx').Condition -notmatch 'OR REINSTALL' -or
+        ($actions | Where-Object Action -eq 'UninstallMenuAppx').Condition -notmatch 'NOT UPGRADINGPRODUCTCODE' -or
+        @($wix.Wix.Package.CustomAction | Where-Object ExeCommand -like '*--msi-driver*').Count -ne 2) {
+        throw 'Missing MSI repair, upgrade or driver guard.'
+    }
+    # Read actual MSI tables without running any custom actions.
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $database = $installer.OpenDatabase((Join-Path $dist '7-Zip-Menu-x64.msi'), 0)
+    foreach ($table in 'InstallExecuteSequence','CustomAction') {
+        $field = if ($table -eq 'CustomAction') { 'Target' } else { 'Condition' }
+        $view = $database.OpenView("SELECT Action, $field FROM $table")
+        $view.Execute()
+        $values = @{}
+        while ($row = $view.Fetch()) { $values[$row.StringData(1)] = $row.StringData(2) }
+        $view.Close()
+        foreach ($action in $wix.Wix.Package.CustomAction) {
+            $expected = if ($field -eq 'Target') { $action.ExeCommand } else {
+                ($actions | Where-Object Action -eq $action.Id).Condition
+            }
+            if ($values[$action.Id] -cne $expected) { throw "Unexpected MSI $field for $($action.Id)" }
+        }
+    }
+    $view = $database.OpenView("SELECT Action, Sequence FROM InstallExecuteSequence")
+    $view.Execute()
+    $sequence = @{}
+    while ($row = $view.Fetch()) { $sequence[$row.StringData(1)] = $row.IntegerData(2) }
+    $view.Close()
+    $last = 0
+    foreach ($step in 'InstallFiles','InstallMenuAppx','RegisterProduct','InstallExecute','RemoveExistingProducts','InstallFinalize') {
+        if ($sequence[$step] -le $last) { throw "Unsafe upgrade sequence at $step" }
+        $last = $sequence[$step]
+    }
+    Write-Output 'PASS: deployment precedes product registration and removal of prior MSI'
+    $view = $database.OpenView("SELECT Property, Value FROM Property")
+    $view.Execute()
+    $properties = @{}
+    while ($row = $view.Fetch()) { $properties[$row.StringData(1)] = $row.StringData(2) }
+    $view.Close()
+    $fixtureEntry.PSChildName = $properties.ProductCode
+    $fixtureEntry.DisplayName = $properties.ProductName
+    $fixtureEntry.Publisher = $properties.Manufacturer
+    if ((Test-ClassicProduct $fixtureEntry) -or $properties.UpgradeCode -ne '{8E845666-D44C-4A3C-9F37-E4C8308D2B12}') {
+        throw 'Incorrect MSI identity.'
+    }
+    $msixVersion = [version](Get-PackageIdentity (Join-Path $dist '7-Zip-Menu-x64.msix')).Version
+    if ($properties.ProductVersion -ne "$($msixVersion.Major).$($msixVersion.Minor).$($msixVersion.Build * 256 + $msixVersion.Revision)") {
+        throw 'MSI and MSIX versions differ.'
+    }
+    Write-Output 'PASS: classic detection and MSI repair/upgrade conditions'
     $null = Assert-ReleaseBundle $dist
     Write-Output 'PASS: current signed/timestamped bundle, embedded MSIX/CER and version agree'
     $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $dist '7-Zip-Menu-x64.msix'))
@@ -26,19 +94,40 @@ try {
         try { [xml]$manifest = $reader.ReadToEnd() } finally { $reader.Dispose() }
         $ns = [Xml.XmlNamespaceManager]::new($manifest.NameTable)
         $ns.AddNamespace('appx', 'http://schemas.microsoft.com/appx/manifest/foundation/windows10')
+        $ns.AddNamespace('com', 'http://schemas.microsoft.com/appx/manifest/com/windows10')
+        $ns.AddNamespace('desktop4', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10/4')
+        $ns.AddNamespace('desktop5', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10/5')
         $ns.AddNamespace('desktop9', 'http://schemas.microsoft.com/appx/manifest/desktop/windows10/9')
         $extensions = $manifest.SelectSingleNode('/appx:Package/appx:Applications/appx:Application[@Id="Menu"]/appx:Extensions', $ns)
-        $classic = $extensions.SelectSingleNode('desktop9:Extension[@Category="windows.fileExplorerClassicContextMenuHandler"]//desktop9:ExtensionHandler[@Type="Directory"]', $ns)
-        $dropHandlers = $extensions.SelectNodes('desktop9:Extension[@Category="windows.fileExplorerClassicDragDropContextMenuHandler"]/desktop9:FileExplorerClassicDragDropContextMenuHandler/desktop9:ExtensionHandler', $ns)
-        if (!$classic -or (($dropHandlers | ForEach-Object { $_.Type } | Sort-Object) -join ',') -ne 'Directory,Drive' -or
-            ($dropHandlers | Where-Object { $_.Clsid -ne $classic.Clsid })) {
-            throw 'Right-drag targets must use the classic handler for Directory and Drive.'
+        $modernId = '41DF78C1-DBAB-470D-AD23-D80B9903EFAC'
+        $classicId = 'B0BA487E-4110-4BEA-AF78-F77BCBDA2CF2'
+        $classes = $extensions.SelectNodes('com:Extension[@Category="windows.comServer"]//com:SurrogateServer/com:Class', $ns)
+        if ($classes.Count -ne 2 -or $classes.Id -notcontains $modernId -or $classes.Id -notcontains $classicId -or
+            ($classes | Where-Object { $_.Path -ne '7-zip.dll' -or $_.ThreadingModel -ne 'STA' })) {
+            throw 'Both packaged COM classes must use the STA menu DLL.'
         }
-        Write-Output 'PASS: packaged right-drag targets reuse the classic handler'
+        $modern = $extensions.SelectNodes('desktop4:Extension[@Category="windows.fileExplorerContextMenus"]//desktop5:ItemType/desktop5:Verb', $ns)
+        $classic = $extensions.SelectNodes('desktop9:Extension[@Category="windows.fileExplorerClassicContextMenuHandler"]//desktop9:ExtensionHandler', $ns)
+        $drop = $extensions.SelectNodes('desktop9:Extension[@Category="windows.fileExplorerClassicDragDropContextMenuHandler"]//desktop9:ExtensionHandler', $ns)
+        if ((($modern | ForEach-Object { $_.ParentNode.Type } | Sort-Object) -join ',') -ne '*,Directory' -or
+            ($modern | Where-Object { $_.Clsid -ne $modernId })) {
+            throw 'Modern file and directory registrations do not match the modern class.'
+        }
+        if ((($classic | ForEach-Object { $_.Type } | Sort-Object) -join ',') -ne '*,Directory,Folder' -or
+            (($drop | ForEach-Object { $_.Type } | Sort-Object) -join ',') -ne 'Directory,Drive' -or
+            (@($classic) + @($drop) | Where-Object { $_.Clsid -ne $classicId })) {
+            throw 'Native context menu and right-drag registrations do not match the classic class.'
+        }
+        Write-Output 'PASS: separate packaged menu identities, file/folder handlers and right-drag targets'
     } finally { $archive.Dispose() }
     foreach ($name in '7-Zip-Menu-x64.msix','7-Zip-Menu.cer','7-Zip-Menu-x64-Setup.exe') {
         Copy-Item -LiteralPath (Join-Path $dist $name) -Destination $temp
     }
+    $msi = Join-Path $temp '7-Zip-Menu-x64.msi'
+    Expect-Rejection { Assert-ReleaseBundle $temp } 'Missing bundle file'
+    [IO.File]::WriteAllText($msi, 'unsigned fixture')
+    Expect-Rejection { Assert-ReleaseBundle $temp } 'Signature validation failed|corrupt|invalid|损坏|无效'
+    Copy-Item -LiteralPath (Join-Path $dist '7-Zip-Menu-x64.msi') -Destination $msi -Force
     $setup = Join-Path $temp '7-Zip-Menu-x64-Setup.exe'
     Remove-Item -LiteralPath $setup
     Expect-Rejection { Assert-ReleaseBundle $temp } 'Missing bundle file'
@@ -134,9 +223,34 @@ try {
     $buildRecord.Inputs = $inputs
     $buildRecordPath = Join-Path $sourceBundle 'BuildInfo.json'
     $version = (Get-PackageIdentity (Join-Path $sourceBundle '7-Zip-Menu-x64.msix')).Version
+    & git -C $sourceRepo add CPP
+    if ($LASTEXITCODE) { throw 'Cannot stage fixture.' }
+    & git -C $sourceRepo -c user.name=Contract -c user.email=contract@example.invalid commit --quiet -m fixture
+    if ($LASTEXITCODE) { throw 'Cannot commit fixture.' }
+    $buildRecord.BaseCommit = & git -C $sourceRepo rev-parse HEAD
+    $buildRecord.SourceKind = 'Git'
+    $buildRecord.WorkingTreeDirty = $true
+    Expect-Rejection { Assert-ReleaseSource $sourceRepo $buildRecord } 'Dirty build'
+    $buildRecord.WorkingTreeDirty = $false
+    $buildRecord.SourceKind = 'Snapshot'
+    Expect-Rejection { Assert-ReleaseSource $sourceRepo $buildRecord } 'Git checkout'
+    $buildRecord.SourceKind = 'Git'
+    $commit = $buildRecord.BaseCommit
+    $buildRecord.BaseCommit = '0' * 40
+    Expect-Rejection { Assert-ReleaseSource $sourceRepo $buildRecord } 'differs from HEAD'
+    $buildRecord.BaseCommit = $commit
+    $localFile = Join-Path $sourceRepo '7z2606-src.7z'
+    Set-Content -LiteralPath $localFile -Value 'private fixture' -Encoding ascii
+    if ('7z2606-src.7z' -in @(Get-ProjectSourceFiles $sourceRepo -TrackedOnly)) { throw 'Untracked source leaked.' }
+    Expect-Rejection { Assert-ReleaseSource $sourceRepo $buildRecord } 'Dirty checkout'
+    Add-Content -LiteralPath (Join-Path $sourceRepo '.git\info\exclude') -Value '7z2606-src.7z' -Encoding ascii
     $savedRecord = $buildRecord | ConvertTo-Json -Depth 5
     $savedRecord | Set-Content -LiteralPath $buildRecordPath -Encoding utf8
     Write-SourceArchive $sourceRepo $sourceBundle (Join-Path $temp 'valid-source.zip') -Version $version
+    $cleanZip = [IO.Compression.ZipFile]::OpenRead((Join-Path $temp 'valid-source.zip'))
+    try {
+        if ($cleanZip.GetEntry('7z2606-src.7z') -or $cleanZip.Entries.Count -ne 3) { throw 'Unexpected ZIP contents.' }
+    } finally { $cleanZip.Dispose() }
     $savedOutputs = $buildRecord.Outputs
     $buildRecord.Outputs = @()
     Expect-Rejection { Assert-BuildOutputRecord $buildRecord $sourceBundle $version } 'Missing build output record'
@@ -167,8 +281,8 @@ try {
     $rejectedZip = Join-Path $temp 'changed-source.zip'
     Expect-Rejection {
         $enumerateSource = (Get-Command Get-ProjectSourceFiles).ScriptBlock
-        function Get-ProjectSourceFiles([string]$Repo) {
-            $paths = @(& $enumerateSource $Repo)
+        function Get-ProjectSourceFiles([string]$Repo, [switch]$TrackedOnly) {
+            $paths = @(& $enumerateSource $Repo -TrackedOnly:$TrackedOnly)
             Set-Content -LiteralPath $sourceFile -Value 'changed while archiving' -Encoding ascii
             $paths
         }
